@@ -114,31 +114,33 @@ impl Store {
         Ok(lock)
     }
 
-    pub fn reserve(
-        &self,
-        id: &str,
-        token: &str,
-        demote_primary: bool,
-        make_primary: bool,
-        resume: bool,
-    ) -> Result<()> {
+    pub fn reserve(&self, id: &str, token: &str, make_primary: bool, resume: bool) -> Result<()> {
         let project = quote(&self.project);
-        let demote = if demote_primary {
-            format!("UPDATE agents SET primary_agent=0 WHERE project={project};")
-        } else {
-            String::new()
-        };
         self.sql(&format!(
-            "BEGIN IMMEDIATE; {demote}
-             INSERT INTO pending (project,id,token,resume,started,make_primary)
-             VALUES ({project},{},{},{},unixepoch(),{});
-             COMMIT;",
+            "INSERT INTO pending (project,id,token,resume,started,make_primary)
+             VALUES ({project},{},{},{},unixepoch(),{});",
             quote(id),
             quote(token),
             usize::from(resume),
             usize::from(make_primary)
         ))?;
 
+        Ok(())
+    }
+
+    pub fn promote(&self, id: &str) -> Result<()> {
+        let project = quote(&self.project);
+        let id = quote(id);
+        let rows = self.sql(&format!(
+            "BEGIN IMMEDIATE;
+             UPDATE agents SET primary_agent=0
+             WHERE project={project} AND primary_agent=1 AND id<>{id}
+               AND EXISTS (SELECT 1 FROM agents WHERE project={project} AND id={id});
+             UPDATE agents SET primary_agent=1 WHERE project={project} AND id={id}
+             RETURNING id;
+             COMMIT;"
+        ))?;
+        ensure!(!rows.is_empty(), "Agent no longer exists");
         Ok(())
     }
 
@@ -160,14 +162,18 @@ impl Store {
             )
         } else {
             format!(
-                "INSERT INTO agents
+                "UPDATE agents SET primary_agent=0
+                 WHERE project={project} AND primary_agent=1
+                   AND EXISTS (SELECT 1 FROM pending
+                               WHERE project={project} AND token={token} AND make_primary=1);
+                 INSERT INTO agents
                  SELECT id, project, token, {}, {}, make_primary FROM pending
-                 WHERE id={} AND project={} AND token={};",
+                 WHERE id={} AND project={project} AND token={token};",
                 quote(session),
                 quote(native_id),
                 quote(id),
-                quote(&self.project),
-                quote(token)
+                project = quote(&self.project),
+                token = quote(token)
             )
         };
         self.sql(&format!(

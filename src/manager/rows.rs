@@ -1,11 +1,11 @@
-use super::{Manager, Row, Target, field};
+use super::{Activity, Manager, Row, Target, field};
 use crate::{
     core::{hc, terminal_name},
     pi::read_report,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 struct TerminalTree {
     children: HashMap<String, Vec<Value>>,
@@ -73,6 +73,7 @@ impl Manager {
                 key: "primary".into(),
                 title: "primary — not started".into(),
                 target: Target::Primary,
+                activity: Activity::Other,
             });
         }
         let lock = self.store.lock().ok();
@@ -90,10 +91,13 @@ impl Manager {
             let mut status = live
                 .map(|t| t["status"].as_str().unwrap_or("unknown"))
                 .unwrap_or("exited · resume");
+            let activity = status.into();
             let association = read_report(&self.report(field(agent, "token")?));
+            let mut task = None;
             if let Ok(report) = association
                 && let Some(session) = report.session
             {
+                task = session.task_label();
                 if agent["session"] != session.path || agent["native_id"] != session.id {
                     if !session.verify().unwrap_or(false) {
                         status = "session unresolved";
@@ -111,8 +115,15 @@ impl Manager {
             }
             rows.push(Row {
                 key: id.into(),
-                title: format!("{name} — {status}"),
+                title: match task {
+                    Some(task) if agent["primary_agent"] == 1 => {
+                        format!("primary: {task} — {status}")
+                    }
+                    Some(task) => format!("{task} — {status}"),
+                    None => format!("{name} — {status}"),
+                },
                 target: Target::Agent(id.into()),
+                activity,
             });
             if let Some(parents) = historical_parents.get(id) {
                 for address in parents {
@@ -120,6 +131,13 @@ impl Manager {
                 }
             }
         }
+        let child_addresses: HashSet<String> = rows
+            .iter()
+            .filter_map(|row| match &row.target {
+                Target::Terminal(address) => Some(address.clone()),
+                _ => None,
+            })
+            .collect();
         for terminal in terminals {
             if terminal["state"] == "live"
                 && !terminal["name"]
@@ -127,14 +145,18 @@ impl Manager {
                     .is_some_and(|n| n.starts_with("pdagent-"))
             {
                 let address = field(&terminal, "address")?;
+                if child_addresses.contains(address) {
+                    continue;
+                }
+                let status = terminal["status"].as_str().unwrap_or("unknown");
                 rows.push(Row {
                     key: address.into(),
                     title: format!(
-                        "{} — {}",
-                        terminal["name"].as_str().unwrap_or(address),
-                        terminal["status"].as_str().unwrap_or("unknown")
+                        "{} — {status}",
+                        terminal["name"].as_str().unwrap_or(address)
                     ),
                     target: Target::Terminal(address.into()),
+                    activity: status.into(),
                 });
             }
         }
@@ -159,6 +181,7 @@ impl Manager {
                 key: address.into(),
                 title: format!("{}└─ {name} — {status}", "  ".repeat(depth - 1)),
                 target: Target::Terminal(address.into()),
+                activity: status.into(),
             });
             Self::append_children(rows, children, address, depth + 1)?;
         }

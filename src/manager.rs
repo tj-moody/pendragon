@@ -17,6 +17,24 @@ pub struct Row {
     pub key: String,
     pub title: String,
     pub target: Target,
+    pub activity: Activity,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activity {
+    Working,
+    Blocked,
+    Other,
+}
+
+impl From<&str> for Activity {
+    fn from(status: &str) -> Self {
+        match status {
+            "working" => Self::Working,
+            "blocked" => Self::Blocked,
+            _ => Self::Other,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -31,6 +49,7 @@ pub enum Request {
     Open(Target),
     NewAgent,
     FreshPrimary,
+    Promote(String),
 }
 
 #[derive(Clone, Copy)]
@@ -71,6 +90,14 @@ impl Manager {
     }
 
     pub fn open(&self, request: Request) -> Result<Opened> {
+        if let Request::Promote(id) = request {
+            let _lock = self.store.lock()?;
+            self.store.promote(&id)?;
+            return Ok(Opened {
+                key: id,
+                terminal: None,
+            });
+        }
         if let Request::Open(Target::Terminal(address)) = &request {
             ensure!(
                 hc(&["get", address])?["state"] == "live",
@@ -85,6 +112,7 @@ impl Manager {
             Request::Open(_) => LaunchMode::Open,
             Request::NewAgent => LaunchMode::NewAgent,
             Request::FreshPrimary => LaunchMode::FreshPrimary,
+            Request::Promote(_) => unreachable!(),
         };
         let _lock = self.store.lock()?;
         let agents = self.store.agents()?;
@@ -93,6 +121,7 @@ impl Manager {
         }
         let existing = match request {
             Request::NewAgent | Request::FreshPrimary => None,
+            Request::Promote(_) => unreachable!(),
             Request::Open(Target::Primary) => agents.iter().find(|a| a["primary_agent"] == 1),
             Request::Open(Target::Agent(id)) => Some(
                 agents
@@ -155,7 +184,6 @@ impl Manager {
         self.store.reserve(
             id,
             token,
-            matches!(mode, LaunchMode::FreshPrimary),
             !matches!(mode, LaunchMode::NewAgent),
             resume.is_some(),
         )?;

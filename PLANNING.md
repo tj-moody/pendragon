@@ -32,9 +32,8 @@ Use Herdr Core (`hc`) as the terminal runtime and Pi as the initial coding harne
 ### Start a fresh primary conversation
 
 1. Press `N` and confirm that a fresh conversation should become primary.
-2. Clear the primary designation. The former primary remains an ordinary agent and retains its session, any running turn, and its children.
-3. Start the new agent in the background. Once its Pi session is verified, save the agent, designate it primary, and select it. Press Enter to attach.
-4. If creation fails, clean up the failed attempt and leave the primary slot empty. The former primary stays an ordinary agent.
+2. Start the new agent in the background. Once its Pi session is verified, save the agent, designate it primary, and select it. Press Enter to attach.
+3. The former primary becomes an ordinary agent and retains its session, any running turn, and its children. If creation fails, clean up the failed attempt and keep the current primary designation.
 
 ### Work with helpers
 
@@ -98,6 +97,7 @@ Render management using an alternate screen. Before terminal attachment, release
 | Enter | Attach, or create/resume when necessary |
 | n | Create helper agent |
 | N | New primary conversation |
+| P | Make the selected managed agent primary |
 | t | Create shell in project |
 | s | Send message to selected agent |
 | i | Interrupt current agent turn |
@@ -259,7 +259,7 @@ Discover runtime descendants of every managed parent. Runtime-only children use 
 - Register workspace and present primary row.
 - Create, attach, detach and reopen primary.
 - Persist native session association and resume after process exit.
-- Start a fresh primary while retaining the former primary and its children. Leave the primary slot empty if creation fails.
+- Start a fresh primary while retaining the former primary and its children. Preserve the existing primary designation if creation fails.
 - Implement core Vim navigation and quit behavior.
 
 ### M2 — Manage agents
@@ -286,7 +286,7 @@ A successful MVP satisfies all of these:
 3. Detach returns to the same selected management row without terminating the agent.
 4. Manager quit and reopen discover the existing runtime terminal without creating duplicates.
 5. Exiting Pi and reopening the primary resumes its exact previous conversation. It reuses a recoverable shell when available and works with a new terminal otherwise.
-6. Creating a fresh primary selects it and preserves the former primary, its conversation, and its children. A failed creation leaves the former primary as an ordinary agent, the primary slot empty, and no agent record or resources from the failed attempt.
+6. Creating a fresh primary selects it and preserves the former primary, its conversation, and its children. A failed creation preserves the current primary designation and leaves no agent record or resources from the failed attempt.
 7. New Core child terminals appear under their parent regardless of primary designation, with accurate reported status. Blocked agents are reachable by keyboard. Creating a helper through the manager keeps the user in management mode.
 8. The list updates when an external Core client creates or removes a relevant agent terminal. Shells appear only when created through the manager, and unrelated projects stay excluded.
 9. A missing or unresolved session returns the user to the current project's management list with an error. A confirmed missing session clears the stale agent record. Runtime failures surface a recoverable state and uncertain launches are reconciled before retrying.
@@ -305,7 +305,7 @@ Test state transitions and persistence/reconciliation with a fake runtime and ha
 - General harness plugin discovery and arbitrary workflow definitions.
 - Automated task queues, scheduling and dependency graphs.
 - Automatic Git worktree creation or merge management.
-- Conversation editing, promotion of an existing agent to primary, and importing externally created shells.
+- Conversation editing, and importing externally created shells.
 - Rich model configuration and credential handling.
 - Complete user-configurable keymaps (centralized defaults in MVP).
 
