@@ -7,8 +7,9 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::{
+    collections::HashSet,
     env, fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
@@ -39,7 +40,7 @@ impl From<&str> for Activity {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     Project { available: bool },
     Primary,
@@ -74,12 +75,11 @@ impl LaunchMode {
 }
 
 enum PendingTarget<'a> {
-    Any,
     Primary,
     Agent(&'a str),
-    Harness(Harness),
 }
 
+#[derive(Debug)]
 pub struct Opened {
     pub key: String,
     pub terminal: Option<String>,
@@ -112,6 +112,11 @@ impl Manager {
             return self.stop(id);
         }
         if let Request::Rename { id, name } = request {
+            let _lock = self.store.lock()?;
+            self.reconcile_locked()?;
+            if self.pending_only(&id)? {
+                bail!("Finish starting this agent's session before renaming it.");
+            }
             self.store.rename(&id, &name)?;
             return Ok(Opened {
                 key: id,
@@ -120,6 +125,10 @@ impl Manager {
         }
         if let Request::Promote(id) = request {
             let _lock = self.store.lock()?;
+            self.reconcile_locked()?;
+            if self.pending_only(&id)? {
+                bail!("Finish starting this agent's session before making it primary.");
+            }
             self.store.promote(&id)?;
             return Ok(Opened {
                 key: id,
@@ -136,62 +145,82 @@ impl Manager {
                 terminal: Some(address.clone()),
             });
         }
-        let mode = match request {
-            Request::Open(_) | Request::OpenPrimary => LaunchMode::Open,
-            Request::NewAgent(_) => LaunchMode::NewAgent,
-            Request::FreshPrimary(_) => LaunchMode::FreshPrimary,
-            Request::Promote(_) => unreachable!(),
-            Request::Send { .. } => unreachable!(),
-            Request::Rename { .. } => unreachable!(),
-            Request::Stop(_) => unreachable!(),
-            Request::Delete(_) => unreachable!(),
-        };
-        let harness = match request {
-            Request::NewAgent(harness) | Request::FreshPrimary(harness) => harness,
-            _ => Harness::Pi,
-        };
-        let _lock = self.store.lock()?;
-        let agents = self.store.agents()?;
-        let pending_target = match request {
-            Request::OpenPrimary => PendingTarget::Primary,
-            Request::NewAgent(harness) | Request::FreshPrimary(harness) => {
-                PendingTarget::Harness(harness)
+        if let Request::Open(Target::Agent(id)) = request {
+            let _lock = self.store.lock()?;
+            self.reconcile_locked()?;
+            let agents = self.store.agents()?;
+            if let Some(agent) = agents.iter().find(|a| a["id"] == id) {
+                return self.open_agent(agent, &agents);
             }
-            _ => PendingTarget::Any,
-        };
-        let existing = match request {
-            Request::NewAgent(_) | Request::FreshPrimary(_) => None,
-            Request::Promote(_) => unreachable!(),
-            Request::Send { .. } => unreachable!(),
-            Request::Rename { .. } => unreachable!(),
-            Request::Stop(_) => unreachable!(),
-            Request::Delete(_) => unreachable!(),
-            Request::Open(Target::Primary) | Request::OpenPrimary => {
-                agents.iter().find(|a| a["primary_agent"] == 1)
-            }
-            Request::Open(Target::Agent(id)) => Some(
-                agents
+            ensure!(
+                self.store
+                    .pending()?
                     .iter()
-                    .find(|a| a["id"] == id)
-                    .context("Agent no longer exists")?,
-            ),
-            Request::Open(Target::Terminal(_)) => {
-                unreachable!("terminal requests return before locking")
+                    .any(|attempt| attempt["id"] == id),
+                "Agent no longer exists"
+            );
+            return self
+                .recover_pending(&agents, LaunchMode::Open, PendingTarget::Agent(&id))?
+                .context("Agent no longer exists");
+        }
+        let _lock = self.store.lock()?;
+        self.reconcile_locked()?;
+        let agents = self.store.agents()?;
+        match request {
+            Request::NewAgent(harness) => self.launch(None, LaunchMode::NewAgent, harness),
+            Request::FreshPrimary(harness) => self.launch(None, LaunchMode::FreshPrimary, harness),
+            Request::Open(Target::Primary) | Request::OpenPrimary => {
+                match agents.iter().find(|a| a["primary_agent"] == 1) {
+                    Some(agent) => self.open_agent(agent, &agents),
+                    None => match self.recover_pending(
+                        &agents,
+                        LaunchMode::Open,
+                        PendingTarget::Primary,
+                    )? {
+                        Some(opened) => Ok(opened),
+                        None => self.launch(None, LaunchMode::Open, Harness::Pi),
+                    },
+                }
             }
             Request::Open(Target::Project { .. }) => bail!("Select an agent to attach."),
-        };
-        match existing {
-            Some(agent) => self.open_agent(agent, &agents),
-            None => match self.recover_pending(&agents, mode, pending_target)? {
-                Some(opened) => Ok(opened),
-                None => self.launch(None, mode, harness),
-            },
+            Request::Open(Target::Agent(_) | Target::Terminal(_)) => {
+                unreachable!("agent and terminal requests return before locking")
+            }
+            Request::Promote(_)
+            | Request::Send { .. }
+            | Request::Rename { .. }
+            | Request::Stop(_)
+            | Request::Delete(_) => unreachable!(),
         }
+    }
+
+    fn pending_only(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .store
+            .pending()?
+            .iter()
+            .any(|attempt| attempt["id"] == id)
+            && !self.store.agents()?.iter().any(|agent| agent["id"] == id))
     }
 
     fn stop(&self, id: String) -> Result<Opened> {
         let _lock = self.store.lock()?;
+        self.reconcile_locked()?;
         let agents = self.store.agents()?;
+        let pending = self.store.pending()?;
+        if let Some(attempt) = pending.iter().find(|attempt| attempt["id"] == id) {
+            let token = field(attempt, "token")?;
+            let terminal = self
+                .find_attempt(token)?
+                .filter(|t| t["state"] == "live")
+                .context("This agent has already exited.")?;
+            hc(&["kill", field(&terminal, "address")?])?;
+            self.discard(&id, token, attempt["resume"] == 1)?;
+            return Ok(Opened {
+                key: id,
+                terminal: None,
+            });
+        }
         let agent = agents
             .iter()
             .find(|a| a["id"] == id)
@@ -208,22 +237,17 @@ impl Manager {
 
     fn delete(&self, id: String) -> Result<Opened> {
         let _lock = self.store.lock()?;
+        self.reconcile_locked()?;
         let agents = self.store.agents()?;
-        let agent = agents
-            .iter()
-            .find(|a| a["id"] == id)
-            .context("Agent no longer exists")?;
+        let pending = self.store.pending()?;
+        let pending_attempt = pending.iter().find(|attempt| attempt["id"] == id);
+        let Some(agent) = agents.iter().find(|a| a["id"] == id) else {
+            let attempt = pending_attempt.context("Agent no longer exists")?;
+            return self.delete_pending(&id, attempt);
+        };
         ensure!(
             agent["primary_agent"] != 1,
             "Promote another agent before deleting the primary."
-        );
-        ensure!(
-            !self
-                .store
-                .pending()?
-                .iter()
-                .any(|attempt| attempt["id"] == id),
-            "Finish reconciling this agent's pending launch before deleting it."
         );
         let report_path = self.report(field(agent, "token")?);
         let session = read_report(&report_path)?
@@ -259,13 +283,10 @@ impl Manager {
                 );
             }
         }
-        for terminal in list(&format!("pendragon-agent={id}"))? {
-            let address = field(&terminal, "address")?;
-            if terminal["state"] == "live" {
-                hc(&["kill", address])?;
-            }
-            hc(&["rm", address])?;
-        }
+        let pending_token = pending_attempt
+            .map(|attempt| field(attempt, "token"))
+            .transpose()?;
+        self.remove_agent_terminals(&id, pending_token)?;
         let latest = read_report(&report_path)?
             .session
             .context("Agent session association is unresolved")?;
@@ -274,16 +295,73 @@ impl Manager {
             "The agent switched sessions during cleanup. Review the agent and retry deletion."
         );
         if harness == Harness::Codex {
-            crate::codex::delete(&session.id, &self.root)?;
+            self.delete_codex_session(&latest)?;
         } else if latest.verify()? {
             remove_if_present(fs::remove_file(&path))?;
         }
         self.store.forget(&id)?;
         let _ = fs::remove_file(report_path);
+        if let Some(attempt) = pending_attempt {
+            self.discard(&id, field(attempt, "token")?, attempt["resume"] == 1)?;
+        }
+        let _ = fs::remove_dir(&owned);
         Ok(Opened {
             key: id,
             terminal: None,
         })
+    }
+
+    fn delete_pending(&self, id: &str, attempt: &Value) -> Result<Opened> {
+        let token = field(attempt, "token")?;
+        let harness = Harness::from_field(&attempt["harness"]);
+        self.remove_agent_terminals(id, Some(token))?;
+        if harness == Harness::Codex
+            && let Ok(report) = read_report(&self.report(token))
+            && let Some(session) = report.session
+            && session.harness == Harness::Codex
+            && crate::codex::valid_id(&session.id)
+        {
+            self.delete_codex_session(&session)?;
+        }
+        self.discard(id, token, attempt["resume"] == 1)?;
+        Ok(Opened {
+            key: id.into(),
+            terminal: None,
+        })
+    }
+
+    fn remove_agent_terminals(&self, id: &str, token: Option<&str>) -> Result<()> {
+        let mut removed = HashSet::new();
+        for terminal in list(&format!("pendragon-agent={id}"))? {
+            let address = field(&terminal, "address")?;
+            if terminal["state"] == "live" {
+                hc(&["kill", address])?;
+            }
+            hc(&["rm", address])?;
+            removed.insert(address.to_owned());
+        }
+        if let Some(token) = token
+            && let Some(terminal) = self.find_attempt(token)?
+        {
+            let address = field(&terminal, "address")?;
+            if !removed.contains(address) {
+                if terminal["state"] == "live" {
+                    hc(&["kill", address])?;
+                }
+                hc(&["rm", address])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn delete_codex_session(&self, session: &Session) -> Result<()> {
+        let has_transcript = !session.path.is_empty() && Path::new(&session.path).exists();
+        if let Err(error) = crate::codex::delete(&session.id, &self.root)
+            && has_transcript
+        {
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn open_agent(&self, agent: &Value, agents: &[Value]) -> Result<Opened> {
@@ -353,13 +431,22 @@ impl Manager {
             }
             Target::Terminal(address) => hc(&["get", &address])?,
             Target::Agent(id) => {
-                let agents = self.store.agents()?;
-                let agent = agents
-                    .iter()
-                    .find(|agent| agent["id"] == id)
-                    .context("Agent no longer exists")?;
-                self.live_agent(&id, field(agent, "token")?)?
-                    .context("Agent has exited. Resume it before sending a message.")?
+                let pending = self.store.pending()?;
+                if let Some(attempt) = pending.iter().find(|attempt| attempt["id"] == id) {
+                    let terminal = self
+                        .find_attempt(field(attempt, "token")?)?
+                        .filter(|t| t["state"] == "live")
+                        .context("Agent has exited. Resume it before sending a message.")?;
+                    hc(&["get", field(&terminal, "address")?])?
+                } else {
+                    let agents = self.store.agents()?;
+                    let agent = agents
+                        .iter()
+                        .find(|agent| agent["id"] == id)
+                        .context("Agent no longer exists")?;
+                    self.live_agent(&id, field(agent, "token")?)?
+                        .context("Agent has exited. Resume it before sending a message.")?
+                }
             }
         };
         ensure!(terminal["state"] == "live", "This terminal has exited.");
@@ -491,28 +578,35 @@ impl Manager {
         let Ok(_lock) = self.store.lock() else {
             return Ok(());
         };
+        self.reconcile_locked()
+    }
+
+    fn reconcile_locked(&self) -> Result<()> {
         let pending = self.store.pending()?;
-        let Some(attempt) = pending.first() else {
+        if pending.is_empty() {
             return Ok(());
-        };
-        let token = field(attempt, "token")?;
-        let harness = Harness::from_field(&attempt["harness"]);
-        let Ok(report) = read_report(&self.report(token)) else {
-            return Ok(());
-        };
-        let Some(terminal) = self.find_attempt(token)? else {
-            return Ok(());
-        };
-        let details = hc(&["get", field(&terminal, "address")?])?;
-        let id = field(attempt, "id")?;
-        let agents = self.store.agents()?;
-        let existing = agents.iter().find(|agent| agent["id"] == id);
-        if running(&details, &report)
-            && let Some(session) = report.session
-            && session_matches(id, existing, &session, harness)
-            && session.verify().unwrap_or(false)
-        {
-            self.commit_ready_launch(id, token, &details, existing, &session)?;
+        }
+        let mut agents = self.store.agents()?;
+        for attempt in &pending {
+            let token = field(attempt, "token")?;
+            let harness = Harness::from_field(&attempt["harness"]);
+            let Ok(report) = read_report(&self.report(token)) else {
+                continue;
+            };
+            let Some(terminal) = self.find_attempt(token)? else {
+                continue;
+            };
+            let details = hc(&["get", field(&terminal, "address")?])?;
+            let id = field(attempt, "id")?;
+            let existing = agents.iter().find(|agent| agent["id"] == id);
+            if running(&details, &report)
+                && let Some(session) = report.session
+                && session_matches(id, existing, &session, harness)
+                && session.verify().unwrap_or(false)
+            {
+                self.commit_ready_launch(id, token, &details, existing, &session)?;
+                agents = self.store.agents()?;
+            }
         }
         Ok(())
     }
@@ -524,28 +618,15 @@ impl Manager {
         target: PendingTarget<'_>,
     ) -> Result<Option<Opened>> {
         let pending = self.store.pending()?;
-        if let Some(attempt) = pending.first() {
+        let attempt = pending.iter().find(|attempt| match target {
+            PendingTarget::Primary => attempt["make_primary"] == 1 && attempt["resume"] == 0,
+            PendingTarget::Agent(expected) => attempt["id"] == expected,
+        });
+        if let Some(attempt) = attempt {
             let token = field(attempt, "token")?;
             if let Some(terminal) = self.find_attempt(token)? {
                 let id = field(attempt, "id")?;
                 let harness = Harness::from_field(&attempt["harness"]);
-                match target {
-                    PendingTarget::Harness(expected) => ensure!(
-                        expected == harness,
-                        "A {} launch is pending. Complete it before launching {}.",
-                        harness.name(),
-                        expected.name(),
-                    ),
-                    PendingTarget::Primary => ensure!(
-                        attempt["make_primary"] == 1 && attempt["resume"] == 0,
-                        "A helper launch is pending. Complete its startup before opening the primary."
-                    ),
-                    PendingTarget::Agent(expected) => ensure!(
-                        expected == id,
-                        "Another agent launch is pending. Complete its startup before resuming this agent."
-                    ),
-                    PendingTarget::Any => (),
-                }
                 let existing = agents.iter().find(|agent| agent["id"] == id);
                 return self
                     .finish(id, token, &terminal, existing, mode, harness)
@@ -720,5 +801,497 @@ fn remove_if_present(result: std::io::Result<()>) -> Result<()> {
     match result {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         result => Ok(result?),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{codex::with_delete_mock, core::with_hc_mock};
+    use serde_json::json;
+    use std::{cell::RefCell, process::Command, rc::Rc};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Result<Self> {
+            let out = Command::new("mktemp").arg("-d").output()?;
+            ensure!(out.status.success());
+            let path = PathBuf::from(String::from_utf8(out.stdout)?.trim()).canonicalize()?;
+            Ok(Self(path))
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn setup_manager() -> Result<(TempDir, Manager)> {
+        let dir = TempDir::new()?;
+        let root = dir.0.join("repo");
+        let state = dir.0.join("state");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&state)?;
+        let store = Store::new(state, "proj-1".into())?;
+        Ok((dir, Manager::new(root, store)))
+    }
+
+    #[test]
+    fn pending_codex_row_uses_agent_target_and_supports_open_stop_and_delete() -> Result<()> {
+        let (_dir, manager) = setup_manager()?;
+        let token = manager.store.launch_token()?;
+        let id = token.clone();
+        fs::create_dir_all(manager.store.state.join("sessions").join(&id))?;
+        manager
+            .store
+            .reserve(&id, &token, false, false, Harness::Codex)?;
+
+        let name = terminal_name(&token);
+        let list_terminal = json!({
+            "address": "t1",
+            "name": name,
+            "state": "live",
+            "status": "idle",
+        });
+        let detail_terminal = json!({
+            "address": "t1",
+            "name": name,
+            "state": "live",
+            "status": { "state": "idle", "app": "codex" },
+        });
+        let calls: Rc<RefCell<Vec<Vec<String>>>> = Rc::default();
+        let calls_for_mock = calls.clone();
+        let list_for_mock = list_terminal.clone();
+        let detail_for_mock = detail_terminal.clone();
+
+        with_hc_mock(
+            move |args| {
+                calls_for_mock
+                    .borrow_mut()
+                    .push(args.iter().map(|arg| (*arg).to_owned()).collect());
+                match args {
+                    ["ls", "--all", "--label", label]
+                        if label.starts_with("pendragon-project=") =>
+                    {
+                        Ok(json!({ "terminals": [list_for_mock.clone()] }))
+                    }
+                    ["ls", "--all", "--label", label]
+                        if label.starts_with("pendragon-agent=")
+                            || label.starts_with("pendragon-launch=") =>
+                    {
+                        Ok(json!({ "terminals": [list_for_mock.clone()] }))
+                    }
+                    ["get", "t1"] => Ok(detail_for_mock.clone()),
+                    ["send", "--if", "idle", "--", "t1", "hello"] => Ok(json!({})),
+                    ["kill", "t1"] | ["rm", "t1"] => Ok(json!({})),
+                    other => bail!("unexpected hc args: {other:?}"),
+                }
+            },
+            || -> Result<()> {
+                let rows = manager.rows(std::slice::from_ref(&list_terminal))?;
+                let pending_row = rows
+                    .iter()
+                    .find(|row| row.key == id)
+                    .context("missing pending codex row")?;
+                assert_eq!(pending_row.target, Target::Agent(id.clone()));
+                assert!(!pending_row.is_primary);
+
+                let opened = manager.open(Request::Open(pending_row.target.clone()))?;
+                assert_eq!(opened.key, id);
+                assert_eq!(opened.terminal.as_deref(), Some("t1"));
+
+                manager.send(pending_row.target.clone(), "hello")?;
+
+                let rename_err = manager
+                    .open(Request::Rename {
+                        id: id.clone(),
+                        name: "renamed".into(),
+                    })
+                    .unwrap_err();
+                assert!(rename_err.to_string().contains("Finish starting"));
+
+                let promote_err = manager.open(Request::Promote(id.clone())).unwrap_err();
+                assert!(promote_err.to_string().contains("Finish starting"));
+
+                let deleted = manager.open(Request::Delete(id.clone()))?;
+                assert_eq!(deleted.key, id);
+                assert!(deleted.terminal.is_none());
+                assert!(manager.store.pending()?.is_empty());
+                assert!(!manager.store.state.join("sessions").join(&id).exists());
+                Ok(())
+            },
+        )?;
+
+        let calls = calls.borrow();
+        assert!(calls.iter().any(|args| args == &["kill", "t1"]));
+        assert!(calls.iter().any(|args| args == &["rm", "t1"]));
+        Ok(())
+    }
+
+    #[test]
+    fn stop_pending_codex_kills_terminal_and_clears_or_commits_by_report() -> Result<()> {
+        let (_dir, manager) = setup_manager()?;
+        let token = manager.store.launch_token()?;
+        let id = token.clone();
+        fs::create_dir_all(manager.store.state.join("sessions").join(&id))?;
+        manager
+            .store
+            .reserve(&id, &token, false, false, Harness::Codex)?;
+
+        let name = terminal_name(&token);
+        let list_terminal = json!({
+            "address": "t1",
+            "name": name,
+            "state": "live",
+            "status": "idle",
+        });
+
+        with_hc_mock(
+            move |args| match args {
+                ["ls", "--all", "--label", label] if label.starts_with("pendragon-launch=") => {
+                    Ok(json!({ "terminals": [list_terminal.clone()] }))
+                }
+                ["kill", "t1"] => Ok(json!({})),
+                other => bail!("unexpected hc args: {other:?}"),
+            },
+            || -> Result<()> {
+                let stopped = manager.open(Request::Stop(id.clone()))?;
+                assert_eq!(stopped.key, id);
+                assert!(manager.store.pending()?.is_empty());
+                assert!(!manager.store.state.join("sessions").join(&id).exists());
+                Ok(())
+            },
+        )?;
+
+        // When a valid Codex session report already arrived before stop, reconcile commits it first.
+        let token2 = manager.store.launch_token()?;
+        let id2 = token2.clone();
+        let native_id = "11111111-2222-4333-8444-555555555555";
+        manager
+            .store
+            .reserve(&id2, &token2, false, false, Harness::Codex)?;
+        fs::write(
+            manager.report(&token2),
+            serde_json::to_vec(&json!({
+                "terminal": "t2",
+                "pid": 4321,
+                "harness": "codex",
+                "session": { "id": native_id, "path": "" },
+            }))?,
+        )?;
+        let list_t2 = json!({
+            "address": "t2",
+            "name": terminal_name(&token2),
+            "state": "live",
+            "status": "idle",
+        });
+        let detail_t2 = json!({
+            "address": "t2",
+            "state": "live",
+            "pid": 4321,
+            "status": { "state": "idle", "app": "codex" },
+            "labels": { "pendragon-launch": token2 },
+        });
+        with_hc_mock(
+            move |args| match args {
+                ["ls", "--all", "--label", label]
+                    if label.starts_with("pendragon-launch=")
+                        || label.starts_with("pendragon-agent=") =>
+                {
+                    Ok(json!({ "terminals": [list_t2.clone()] }))
+                }
+                ["get", "t2"] => Ok(detail_t2.clone()),
+                ["kill", "t2"] => Ok(json!({})),
+                other => bail!("unexpected hc args: {other:?}"),
+            },
+            || -> Result<()> {
+                let stopped = manager.open(Request::Stop(id2.clone()))?;
+                assert_eq!(stopped.key, id2);
+                assert!(manager.store.pending()?.is_empty());
+                assert_eq!(manager.store.agents()?.len(), 1);
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn committed_codex_without_transcript_deletes_even_when_codex_delete_fails() -> Result<()> {
+        let (_dir, manager) = setup_manager()?;
+        let token = manager.store.launch_token()?;
+        let id = token.clone();
+        let native_id = "11111111-2222-4333-8444-555555555555";
+        manager
+            .store
+            .reserve(&id, &token, false, false, Harness::Codex)?;
+        manager
+            .store
+            .commit_launch(&id, &token, "", native_id, false)?;
+        fs::write(
+            manager.report(&token),
+            serde_json::to_vec(&json!({
+                "terminal": "t1",
+                "pid": 1234,
+                "harness": "codex",
+                "session": { "id": native_id, "path": "" },
+            }))?,
+        )?;
+
+        with_hc_mock(
+            move |args| match args {
+                ["ls", "--all", "--label", label] if label.starts_with("pendragon-agent=") => {
+                    Ok(json!({
+                        "terminals": [{
+                            "address": "t1",
+                            "state": "live",
+                        }]
+                    }))
+                }
+                ["kill", "t1"] | ["rm", "t1"] => Ok(json!({})),
+                other => bail!("unexpected hc args: {other:?}"),
+            },
+            || {
+                with_delete_mock(
+                    |_, _| {
+                        bail!("Codex could not delete the session: Error: failed to delete session")
+                    },
+                    || -> Result<()> {
+                        manager.open(Request::Delete(id.clone()))?;
+                        assert!(manager.store.agents()?.is_empty());
+                        assert!(!manager.report(&token).exists());
+                        Ok(())
+                    },
+                )
+            },
+        )
+    }
+
+    #[test]
+    fn committed_codex_with_transcript_propagates_codex_delete_error() -> Result<()> {
+        let (dir, manager) = setup_manager()?;
+        let token = manager.store.launch_token()?;
+        let id = token.clone();
+        let native_id = "11111111-2222-4333-8444-555555555555";
+        let transcript = dir.0.join("rollout.jsonl");
+        fs::write(
+            &transcript,
+            format!(
+                "{}\n",
+                json!({ "type": "session_meta", "payload": { "id": native_id } })
+            ),
+        )?;
+        let transcript_str = transcript.to_str().unwrap().to_owned();
+        manager
+            .store
+            .reserve(&id, &token, false, false, Harness::Codex)?;
+        manager
+            .store
+            .commit_launch(&id, &token, &transcript_str, native_id, false)?;
+        fs::write(
+            manager.report(&token),
+            serde_json::to_vec(&json!({
+                "terminal": "t1",
+                "pid": 1234,
+                "harness": "codex",
+                "session": { "id": native_id, "path": transcript_str },
+            }))?,
+        )?;
+
+        with_hc_mock(
+            move |args| match args {
+                ["ls", "--all", "--label", label] if label.starts_with("pendragon-agent=") => {
+                    Ok(json!({ "terminals": [] }))
+                }
+                other => bail!("unexpected hc args: {other:?}"),
+            },
+            || {
+                with_delete_mock(
+                    |_, _| bail!("Codex could not delete the session: permission denied"),
+                    || -> Result<()> {
+                        let error = manager.open(Request::Delete(id.clone())).unwrap_err();
+                        assert!(error.to_string().contains("permission denied"));
+                        assert_eq!(manager.store.agents()?.len(), 1);
+                        Ok(())
+                    },
+                )
+            },
+        )
+    }
+
+    #[test]
+    fn pending_codex_agents_do_not_block_each_other_or_other_agents() -> Result<()> {
+        let (dir, manager) = setup_manager()?;
+        let t1 = manager.store.launch_token()?;
+        let t2 = manager.store.launch_token()?;
+        let pi_id = manager.store.launch_token()?;
+        let pi_dir = manager.store.state.join("sessions").join(&pi_id);
+        fs::create_dir_all(&pi_dir)?;
+        let pi_session = pi_dir.join("session.jsonl");
+        fs::write(
+            &pi_session,
+            format!("{}\n", json!({ "type": "session", "id": pi_id })),
+        )?;
+        let pi_session_str = pi_session.to_str().unwrap().to_owned();
+        manager
+            .store
+            .reserve(&pi_id, &pi_id, false, false, Harness::Pi)?;
+        manager
+            .store
+            .commit_launch(&pi_id, &pi_id, &pi_session_str, &pi_id, false)?;
+        fs::write(
+            manager.report(&pi_id),
+            serde_json::to_vec(&json!({
+                "terminal": "tp0",
+                "pid": 111,
+                "harness": "pi",
+                "session": { "id": pi_id, "path": pi_session_str },
+            }))?,
+        )?;
+
+        manager
+            .store
+            .reserve(&t1, &t1, false, false, Harness::Codex)?;
+        manager
+            .store
+            .reserve(&t2, &t2, false, false, Harness::Codex)?;
+
+        let term1 = json!({
+            "address": "c1",
+            "name": terminal_name(&t1),
+            "state": "live",
+            "status": "idle",
+        });
+        let term2 = json!({
+            "address": "c2",
+            "name": terminal_name(&t2),
+            "state": "live",
+            "status": "idle",
+        });
+        let list_terms = vec![term1.clone(), term2.clone()];
+        let manager_state = manager.store.state.clone();
+        let dir_root = dir.0.clone();
+        let mock_t1 = t1.clone();
+        let mock_t2 = t2.clone();
+        let mock_term1 = term1.clone();
+        let mock_term2 = term2.clone();
+        let mock_pi_id = pi_id.clone();
+
+        with_hc_mock(
+            move |args| match args {
+                ["ls", "--all", "--label", label] if label.starts_with("pendragon-project=") => {
+                    Ok(json!({ "terminals": list_terms.clone() }))
+                }
+                ["ls", "--all", "--label", label] if label.starts_with("pendragon-agent=") => {
+                    Ok(json!({ "terminals": [] }))
+                }
+                ["ls", "--all", "--label", label] if label.starts_with("pendragon-launch=") => {
+                    let token = label.strip_prefix("pendragon-launch=").unwrap();
+                    if token == mock_t1 {
+                        Ok(json!({ "terminals": [mock_term1.clone()] }))
+                    } else if token == mock_t2 {
+                        Ok(json!({ "terminals": [mock_term2.clone()] }))
+                    } else {
+                        Ok(json!({ "terminals": [] }))
+                    }
+                }
+                ["run", "--bg", ..] => {
+                    let launch_label = args
+                        .iter()
+                        .find(|a| a.starts_with("pendragon-launch="))
+                        .unwrap();
+                    let launch_token = launch_label.strip_prefix("pendragon-launch=").unwrap();
+                    let is_pi = args.contains(&"pi");
+                    let addr = if is_pi { "tp1" } else { "c3" };
+                    if is_pi {
+                        let session = if args.contains(&"--session") {
+                            pi_session.to_str().unwrap().to_owned()
+                        } else {
+                            let sdir = manager_state.join("sessions").join(launch_token);
+                            fs::create_dir_all(&sdir).unwrap();
+                            let spath = sdir.join("session.jsonl");
+                            fs::write(
+                                &spath,
+                                format!("{}\n", json!({ "type": "session", "id": launch_token })),
+                            )
+                            .unwrap();
+                            spath.to_str().unwrap().to_owned()
+                        };
+                        let session_id = if args.contains(&"--session") {
+                            mock_pi_id.clone()
+                        } else {
+                            launch_token.to_owned()
+                        };
+                        fs::write(
+                            manager_state.join(format!("session-{launch_token}.json")),
+                            serde_json::to_vec(&json!({
+                                "terminal": addr,
+                                "pid": 999,
+                                "harness": "pi",
+                                "session": { "id": session_id, "path": session },
+                            }))
+                            .unwrap(),
+                        )
+                        .unwrap();
+                    }
+                    Ok(json!({
+                        "address": addr,
+                        "state": "live",
+                        "pid": 999,
+                        "status": { "state": "idle", "app": if is_pi { "pi" } else { "codex" } },
+                        "labels": { "pendragon-launch": launch_token },
+                    }))
+                }
+                ["get", "tp1"] => Ok(json!({
+                    "address": "tp1",
+                    "state": "live",
+                    "pid": 999,
+                    "status": { "state": "idle", "app": "pi" },
+                    "labels": {},
+                })),
+                ["get", "c3"] => Ok(json!({
+                    "address": "c3",
+                    "state": "live",
+                    "pid": 999,
+                    "status": { "state": "idle", "app": "codex" },
+                })),
+                ["label", ..] => Ok(json!({})),
+                other => bail!("unexpected hc args in {:?}: {other:?}", dir_root),
+            },
+            || -> Result<()> {
+                let rows = manager.rows(&[term1.clone(), term2.clone()])?;
+                assert!(
+                    rows.iter()
+                        .any(|r| r.key == t1 && r.target == Target::Agent(t1.clone()))
+                );
+                assert!(
+                    rows.iter()
+                        .any(|r| r.key == t2 && r.target == Target::Agent(t2.clone()))
+                );
+
+                // Starting a third Codex helper works independently of t1 and t2.
+                let new_codex = manager.open(Request::NewAgent(Harness::Codex))?;
+                assert_ne!(new_codex.key, t1);
+                assert_ne!(new_codex.key, t2);
+                assert_eq!(manager.store.pending()?.len(), 3);
+
+                // Resuming an existing exited Pi agent is not blocked by pending Codex agents.
+                let resumed = manager.open(Request::Open(Target::Agent(pi_id.clone())))?;
+                assert_eq!(resumed.key, pi_id);
+                assert_eq!(resumed.terminal.as_deref(), Some("tp1"));
+
+                // Opening primary is not blocked by pending Codex helpers.
+                let primary = manager.open(Request::OpenPrimary)?;
+                assert_eq!(primary.terminal.as_deref(), Some("tp1"));
+                assert!(
+                    manager
+                        .store
+                        .agents()?
+                        .iter()
+                        .any(|a| a["id"] == primary.key && a["primary_agent"] == 1)
+                );
+                Ok(())
+            },
+        )
     }
 }

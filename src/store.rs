@@ -81,9 +81,9 @@ impl Store {
             );
             CREATE UNIQUE INDEX IF NOT EXISTS one_primary ON agents(project) WHERE primary_agent=1;
             CREATE TABLE IF NOT EXISTS pending (
-                project TEXT PRIMARY KEY, id TEXT NOT NULL, token TEXT NOT NULL,
+                token TEXT PRIMARY KEY, project TEXT NOT NULL, id TEXT NOT NULL,
                 resume INTEGER NOT NULL, started INTEGER NOT NULL,
-                make_primary INTEGER NOT NULL DEFAULT 1
+                make_primary INTEGER NOT NULL DEFAULT 1, harness TEXT NOT NULL DEFAULT 'pi'
             );
         ",
         )?;
@@ -91,7 +91,37 @@ impl Store {
         manager.ensure_column("agents", "display_name", "TEXT")?;
         manager.ensure_column("agents", "harness", "TEXT NOT NULL DEFAULT 'pi'")?;
         manager.ensure_column("pending", "harness", "TEXT NOT NULL DEFAULT 'pi'")?;
+        manager.migrate_pending()?;
         Ok(manager)
+    }
+
+    fn migrate_pending(&self) -> Result<()> {
+        if self.has_project_pk()?
+            && let Err(error) = self.sql(
+                "BEGIN IMMEDIATE;
+                 CREATE TABLE IF NOT EXISTS pending_v2 (
+                     token TEXT PRIMARY KEY, project TEXT NOT NULL, id TEXT NOT NULL,
+                     resume INTEGER NOT NULL, started INTEGER NOT NULL,
+                     make_primary INTEGER NOT NULL DEFAULT 1, harness TEXT NOT NULL DEFAULT 'pi'
+                 );
+                 INSERT OR IGNORE INTO pending_v2 (token, project, id, resume, started, make_primary, harness)
+                 SELECT token, project, id, resume, started, make_primary, harness FROM pending;
+                 DROP TABLE pending;
+                 ALTER TABLE pending_v2 RENAME TO pending;
+                 COMMIT;",
+            )
+            && self.has_project_pk()?
+        {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn has_project_pk(&self) -> Result<bool> {
+        Ok(self
+            .sql("PRAGMA table_info(pending)")?
+            .iter()
+            .any(|entry| entry["name"] == "project" && entry["pk"] == 1))
     }
 
     fn ensure_column(&self, table: &str, column: &str, definition: &str) -> Result<()> {
@@ -144,6 +174,16 @@ impl Store {
             .truncate(false)
             .mode(0o600)
             .open(self.state.join(format!("{}.lock", self.project)))?;
+        #[cfg(test)]
+        for _ in 0..10 {
+            match lock.try_lock() {
+                Ok(()) => return Ok(lock),
+                Err(fs::TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
         lock.try_lock()
             .context("Another manager is opening an agent in this workspace")?;
         Ok(lock)
@@ -229,7 +269,7 @@ impl Store {
     pub fn pending(&self) -> Result<Vec<Value>> {
         let project = quote(&self.project);
         self.sql(&format!(
-            "SELECT *, unixepoch()-started AS age FROM pending WHERE project={project}"
+            "SELECT *, unixepoch()-started AS age FROM pending WHERE project={project} ORDER BY started, rowid"
         ))
     }
     pub fn rename(&self, id: &str, name: &str) -> Result<()> {
@@ -273,6 +313,41 @@ impl Store {
             quote(native_id),
             quote(id)
         ))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_legacy_pending_table_primary_key() -> Result<()> {
+        let out = Command::new("mktemp").arg("-d").output()?;
+        ensure!(out.status.success());
+        let dir = PathBuf::from(String::from_utf8(out.stdout)?.trim()).canonicalize()?;
+        let db = dir.join("manager.sqlite3");
+        let setup = Command::new("sqlite3")
+            .arg(&db)
+            .arg(
+                "CREATE TABLE pending (
+                    project TEXT PRIMARY KEY, id TEXT NOT NULL, token TEXT NOT NULL,
+                    resume INTEGER NOT NULL, started INTEGER NOT NULL,
+                    make_primary INTEGER NOT NULL DEFAULT 1, harness TEXT NOT NULL DEFAULT 'pi'
+                );
+                INSERT INTO pending VALUES ('proj', 'id1', 'tok1', 0, 100, 0, 'codex');",
+            )
+            .output()?;
+        ensure!(setup.status.success());
+
+        let store = Store::new(dir.clone(), "proj".into())?;
+        store.reserve("id2", "tok2", false, false, Harness::Codex)?;
+        let pending = store.pending()?;
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0]["id"], "id1");
+        assert_eq!(pending[1]["id"], "id2");
+
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 }

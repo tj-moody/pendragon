@@ -9,7 +9,35 @@ use std::{
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[cfg(test)]
+type HcMock = Box<dyn FnMut(&[&str]) -> Result<Value>>;
+
+#[cfg(test)]
+std::thread_local! {
+    static HC_MOCK: std::cell::RefCell<Option<HcMock>> = std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub fn with_hc_mock<T>(
+    handler: impl FnMut(&[&str]) -> Result<Value> + 'static,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            HC_MOCK.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+    HC_MOCK.with(|cell| *cell.borrow_mut() = Some(Box::new(handler)));
+    let _reset = Reset;
+    f()
+}
+
 pub fn hc(args: &[&str]) -> Result<Value> {
+    #[cfg(test)]
+    if let Some(result) = HC_MOCK.with(|cell| cell.borrow_mut().as_mut().map(|mock| mock(args))) {
+        return result;
+    }
     let mut child = Command::new("hc")
         .arg("--json")
         .args(args)

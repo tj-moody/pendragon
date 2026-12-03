@@ -80,7 +80,37 @@ pub fn hook() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+type DeleteMock = Box<dyn FnMut(&str, &Path) -> Result<()>>;
+
+#[cfg(test)]
+std::thread_local! {
+    static DELETE_MOCK: std::cell::RefCell<Option<DeleteMock>> = std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub fn with_delete_mock<T>(
+    handler: impl FnMut(&str, &Path) -> Result<()> + 'static,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DELETE_MOCK.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+    DELETE_MOCK.with(|cell| *cell.borrow_mut() = Some(Box::new(handler)));
+    let _reset = Reset;
+    f()
+}
+
 pub fn delete(id: &str, root: &Path) -> Result<()> {
+    #[cfg(test)]
+    if let Some(result) =
+        DELETE_MOCK.with(|cell| cell.borrow_mut().as_mut().map(|mock| mock(id, root)))
+    {
+        return result;
+    }
     ensure!(valid_id(id), "Invalid Codex session UUID");
     let output = Command::new("codex")
         .args(["delete", "--force", id])

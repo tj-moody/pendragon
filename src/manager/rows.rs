@@ -66,26 +66,29 @@ impl Manager {
         } = TerminalTree::load(&terminals, all, !agents.is_empty())?;
         let mut rows = self.primary_placeholder(&agents, "not started");
         let lock = self.store.lock().ok();
-        if let Some(attempt) = self.store.pending()?.first()
-            && Harness::from_field(&attempt["harness"]) == Harness::Codex
-        {
-            let token = field(attempt, "token")?;
+        for attempt in self.store.pending()? {
+            if Harness::from_field(&attempt["harness"]) != Harness::Codex {
+                continue;
+            }
+            let token = field(&attempt, "token")?;
             let name = terminal_name(token);
             if let Some(terminal) = terminals.iter().find(|terminal| terminal["name"] == name) {
                 let address = field(terminal, "address")?;
                 if terminal["state"] == "live" {
+                    let id = field(&attempt, "id")?;
+                    let resume = attempt["resume"] == 1;
+                    let is_primary = resume
+                        && agents
+                            .iter()
+                            .any(|agent| agent["id"] == id && agent["primary_agent"] == 1);
                     rows.push(Row {
                         project: self.store.project.clone(),
-                        key: if attempt["resume"] == 1 {
-                            address.into()
-                        } else {
-                            field(attempt, "id")?.into()
-                        },
+                        key: if resume { address.into() } else { id.into() },
                         title: "Codex — pending session · Enter to attach and send first prompt"
                             .into(),
-                        target: Target::Terminal(address.into()),
+                        target: Target::Agent(id.into()),
                         activity: terminal["status"].as_str().unwrap_or_default().into(),
-                        is_primary: false,
+                        is_primary,
                     });
                 } else if terminal["state"] == "finished"
                     && terminal["reason"] != "spawn_pending"

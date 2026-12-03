@@ -308,6 +308,31 @@ impl View {
         }
     }
 
+    fn stop(&mut self) {
+        match self.selected_row() {
+            Some(Row {
+                target: Target::Agent(id),
+                project,
+                ..
+            }) => self.confirm = Some((project.clone(), Confirmation::Stop(id.clone()))),
+            _ => self.message = "Select a managed agent to stop.".into(),
+        }
+    }
+
+    fn delete(&mut self) {
+        match self.selected_row() {
+            Some(row) if row.is_primary => {
+                self.message = "Promote another agent before deleting the primary.".into();
+            }
+            Some(Row {
+                target: Target::Agent(id),
+                project,
+                ..
+            }) => self.confirm = Some((project.clone(), Confirmation::Delete(id.clone()))),
+            _ => self.message = "Select a managed agent to delete.".into(),
+        }
+    }
+
     fn compose_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> Option<ScopedRequest> {
         let draft = self.draft.as_mut()?;
         match code {
@@ -638,25 +663,8 @@ pub fn run(
                         view.choose_harness = Some((project, key.code == KeyCode::Char('N')));
                     }
                 }
-                KeyCode::Char('x') if !view.pending => match view.selected_row() {
-                    Some(Row {
-                        target: Target::Agent(id),
-                        project,
-                        ..
-                    }) => view.confirm = Some((project.clone(), Confirmation::Stop(id.clone()))),
-                    _ => view.message = "Select a managed agent to stop.".into(),
-                },
-                KeyCode::Char('d') if !view.pending => match view.selected_row() {
-                    Some(row) if row.is_primary => {
-                        view.message = "Promote another agent before deleting the primary.".into()
-                    }
-                    Some(Row {
-                        target: Target::Agent(id),
-                        project,
-                        ..
-                    }) => view.confirm = Some((project.clone(), Confirmation::Delete(id.clone()))),
-                    _ => view.message = "Select a managed agent to delete.".into(),
-                },
+                KeyCode::Char('x') if !view.pending => view.stop(),
+                KeyCode::Char('d') if !view.pending => view.delete(),
                 KeyCode::Char('P') if !view.pending => {
                     if let Some(Row {
                         target: Target::Agent(id),
@@ -775,5 +783,61 @@ mod tests {
         assert_eq!(view.selected_row().unwrap().key, "t4");
         view.jump_blocked();
         assert_eq!(view.selected_row().unwrap().key, "t2");
+    }
+
+    #[test]
+    fn stop_and_delete_require_managed_agent_and_block_deleting_primary() {
+        let mut view = View::new("workspace".into());
+        view.replace_rows(vec![
+            Row {
+                project: "workspace".into(),
+                key: "primary-id".into(),
+                title: "primary — idle".into(),
+                target: Target::Agent("primary-id".into()),
+                activity: Activity::Other,
+                is_primary: true,
+            },
+            Row {
+                project: "workspace".into(),
+                key: "pending-id".into(),
+                title: "Codex — pending session · Enter to attach and send first prompt".into(),
+                target: Target::Agent("pending-id".into()),
+                activity: Activity::Other,
+                is_primary: false,
+            },
+            row("t2", "shell — running", Activity::Other),
+        ]);
+
+        view.select_key("primary-id");
+        view.delete();
+        assert!(view.confirm.is_none());
+        assert_eq!(
+            view.message,
+            "Promote another agent before deleting the primary."
+        );
+
+        view.select_key("pending-id");
+        view.stop();
+        assert!(matches!(
+            &view.confirm,
+            Some((project, Confirmation::Stop(id))) if project == "workspace" && id == "pending-id"
+        ));
+
+        view.confirm = None;
+        view.delete();
+        assert!(matches!(
+            &view.confirm,
+            Some((project, Confirmation::Delete(id))) if project == "workspace" && id == "pending-id"
+        ));
+
+        view.confirm = None;
+        view.select_key("t2");
+        view.stop();
+        assert!(view.confirm.is_none());
+        assert_eq!(view.message, "Select a managed agent to stop.");
+
+        view.delete();
+        assert!(view.confirm.is_none());
+        assert_eq!(view.message, "Select a managed agent to delete.");
     }
 }
