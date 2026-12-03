@@ -1,7 +1,7 @@
 //! Antigravity CLI lifecycle hooks run in the harness and report into the owning Core terminal.
 use crate::harness::{
     Harness, install_skill_set, run_delete_command, session_entries, task_text, valid_uuid,
-    write_hook_report,
+    write_atomic, write_hook_report,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -46,15 +46,9 @@ pub fn install_hook_at(path: &Path) -> Result<()> {
         return Ok(());
     }
     root.insert("pendragon".into(), spec);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
     let mut body = serde_json::to_vec_pretty(&Value::Object(root))?;
     body.push(b'\n');
-    fs::write(&temporary, body)?;
-    fs::rename(temporary, path)?;
-    Ok(())
+    write_atomic(path, &body)
 }
 
 pub fn hook() -> Result<()> {

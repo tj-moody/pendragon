@@ -1,80 +1,27 @@
+mod screen;
+mod workspaces;
+
 use crate::{
     harness::Harness,
     manager::{Activity, Request, Row, Target},
-    pty,
     worker::{ScopedRequest, Update},
 };
 use anyhow::Result;
-use crossterm::{
-    cursor,
-    event::{
-        self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, Event, KeyCode,
-        KeyEventKind, KeyModifiers,
-    },
-    execute,
-    terminal::{Clear, ClearType, EnterAlternateScreen, enable_raw_mode},
-};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
-    DefaultTerminal, Frame,
+    Frame,
     layout::{Constraint, Layout},
     text::Line,
     widgets::{Block, List, ListState, Paragraph},
 };
+use screen::{Screen, attach_optimistic, attach_terminal};
 use std::{
     collections::HashSet,
-    io,
     path::{Path, PathBuf},
-    process::ExitStatus,
     sync::mpsc,
-    time::{Duration, Instant},
+    time::Duration,
 };
-struct Screen(DefaultTerminal);
-
-impl Screen {
-    fn enter() -> Result<Self> {
-        match ratatui::try_init() {
-            Ok(terminal) => Ok(Self(terminal)),
-            Err(error) => {
-                ratatui::restore();
-                Err(error.into())
-            }
-        }
-    }
-
-    /// Keep raw mode and the alternate screen active while an attached child
-    /// runs in its own PTY so keystrokes pass through and detached output stays
-    /// off the outer shell scrollback.
-    fn suspend(&mut self) -> Result<()> {
-        execute!(
-            io::stdout(),
-            cursor::Show,
-            Clear(ClearType::All),
-            cursor::MoveTo(0, 0)
-        )?;
-        Ok(())
-    }
-
-    fn resume(&mut self) -> Result<()> {
-        enable_raw_mode()?;
-        execute!(
-            io::stdout(),
-            EnterAlternateScreen,
-            DisableMouseCapture,
-            DisableBracketedPaste,
-            DisableFocusChange,
-            cursor::Hide,
-            Clear(ClearType::All),
-            cursor::MoveTo(0, 0)
-        )?;
-        self.0.clear()?;
-        Ok(())
-    }
-}
-impl Drop for Screen {
-    fn drop(&mut self) {
-        ratatui::restore();
-    }
-}
+use workspaces::{WorkspaceViews, heading_key, overview_key};
 fn clean(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).collect()
 }
@@ -228,14 +175,7 @@ impl View {
                 }
                 return;
             }
-            KeyCode::Backspace => {
-                self.filter.pop();
-            }
-            KeyCode::Char(c)
-                if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                self.filter.push(c);
-            }
+            _ if edit_text_key(&mut self.filter, code, modifiers) => (),
             _ => return,
         }
         self.refresh_visible(selected.as_deref());
@@ -330,46 +270,44 @@ impl View {
         }
     }
 
-    fn rename(&mut self) {
+    fn selected_managed(&mut self, empty_message: &str) -> Option<(String, String)> {
         if let Some(Row {
             target: Target::Agent(id),
             project,
             ..
         }) = self.selected_row()
         {
+            Some((project.clone(), id.clone()))
+        } else {
+            self.message = empty_message.into();
+            None
+        }
+    }
+
+    fn rename(&mut self) {
+        if let Some((project, id)) = self.selected_managed("Select a managed agent to rename.") {
             self.draft = Some(Draft {
-                project: project.clone(),
-                kind: DraftKind::Rename(id.clone()),
+                project,
+                kind: DraftKind::Rename(id),
                 text: String::new(),
             });
             self.message.clear();
-        } else {
-            self.message = "Select a managed agent to rename.".into();
         }
     }
 
     fn stop(&mut self) {
-        match self.selected_row() {
-            Some(Row {
-                target: Target::Agent(id),
-                project,
-                ..
-            }) => self.confirm = Some((project.clone(), Confirmation::Stop(id.clone()))),
-            _ => self.message = "Select a managed agent to stop.".into(),
+        if let Some((project, id)) = self.selected_managed("Select a managed agent to stop.") {
+            self.confirm = Some((project, Confirmation::Stop(id)));
         }
     }
 
     fn delete(&mut self) {
-        match self.selected_row() {
-            Some(row) if row.is_primary => {
-                self.message = "Promote another agent before deleting the primary.".into();
-            }
-            Some(Row {
-                target: Target::Agent(id),
-                project,
-                ..
-            }) => self.confirm = Some((project.clone(), Confirmation::Delete(id.clone()))),
-            _ => self.message = "Select a managed agent to delete.".into(),
+        if self.selected_row().is_some_and(|row| row.is_primary) {
+            self.message = "Promote another agent before deleting the primary.".into();
+            return;
+        }
+        if let Some((project, id)) = self.selected_managed("Select a managed agent to delete.") {
+            self.confirm = Some((project, Confirmation::Delete(id)));
         }
     }
 
@@ -397,15 +335,9 @@ impl View {
                     },
                 });
             }
-            KeyCode::Backspace => {
-                draft.text.pop();
+            _ => {
+                edit_text_key(&mut draft.text, code, modifiers);
             }
-            KeyCode::Char(c)
-                if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                draft.text.push(c);
-            }
-            _ => (),
         }
         None
     }
@@ -489,7 +421,7 @@ impl View {
     fn draw(&mut self, root: &Path, screen: &mut Screen) -> Result<()> {
         self.list_state
             .select((!self.visible.is_empty()).then_some(self.selected));
-        screen.0.draw(|frame| {
+        screen.draw(|frame| {
             let [header, body, status, footer] = Layout::vertical([
                 Constraint::Length(1),
                 Constraint::Min(0),
@@ -575,69 +507,233 @@ impl View {
         Ok(())
     }
 }
-mod workspaces;
-use workspaces::{WorkspaceViews, heading_key, overview_key};
 
-const OPTIMISTIC_FALLBACK_WINDOW: Duration = Duration::from_secs(2);
-
-fn attach_message(result: Result<ExitStatus>) -> String {
-    match result {
-        Ok(status) if status.success() => String::new(),
-        Ok(status) => format!("hc attach exited with {status}"),
-        Err(error) => format!("Cannot attach: {error}"),
+fn edit_text_key(text: &mut String, code: KeyCode, modifiers: KeyModifiers) -> bool {
+    match code {
+        KeyCode::Backspace => {
+            text.pop();
+            true
+        }
+        KeyCode::Char(c) if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+            text.push(c);
+            true
+        }
+        _ => false,
     }
 }
 
-fn should_fallback_attach(elapsed: Duration, result: &Result<ExitStatus>) -> bool {
-    elapsed < OPTIMISTIC_FALLBACK_WINDOW && !matches!(result, Ok(status) if status.success())
-}
-
-fn complete_attach(
-    views: &mut WorkspaceViews,
+fn send_pending(
     request: &mpsc::Sender<ScopedRequest>,
-    result: Result<ExitStatus>,
-) {
-    let view = views.active_mut();
-    view.message = attach_message(result);
-    let _ = request.send(ScopedRequest {
-        project: view.project.clone(),
-        action: Request::Refresh,
-    });
-}
-
-fn attach_terminal(
-    screen: &mut Screen,
-    views: &mut WorkspaceViews,
-    request: &mpsc::Sender<ScopedRequest>,
-    address: &str,
+    view: &mut View,
+    project: String,
+    action: Request,
 ) -> Result<()> {
-    screen.suspend()?;
-    let result = pty::attach(address);
-    screen.resume()?;
-    complete_attach(views, request, result);
+    request.send(ScopedRequest { project, action })?;
+    view.pending = true;
+    view.message.clear();
     Ok(())
 }
 
-fn attach_optimistic(
+fn open_or_attach(
     screen: &mut Screen,
     views: &mut WorkspaceViews,
     request: &mpsc::Sender<ScopedRequest>,
-    address: &str,
-    fallback: ScopedRequest,
+    address: Option<String>,
+    project: String,
+    action: Request,
 ) -> Result<()> {
-    screen.suspend()?;
-    let started = Instant::now();
-    let result = pty::attach(address);
-    screen.resume()?;
-    if should_fallback_attach(started.elapsed(), &result) {
-        request.send(fallback)?;
-        let view = views.active_mut();
-        view.pending = true;
-        view.message.clear();
+    if let Some(address) = address {
+        views.active_mut().message.clear();
+        attach_optimistic(
+            screen,
+            views,
+            request,
+            &address,
+            ScopedRequest { project, action },
+        )
     } else {
-        complete_attach(views, request, result);
+        send_pending(request, views.active_mut(), project, action)
     }
-    Ok(())
+}
+
+enum KeyOutcome {
+    Redraw,
+    Skip,
+    Quit,
+}
+
+fn handle_modal_key(
+    view: &mut View,
+    request: &mpsc::Sender<ScopedRequest>,
+    code: KeyCode,
+    modifiers: KeyModifiers,
+) -> Result<Option<KeyOutcome>> {
+    if view.draft.is_some() {
+        if let Some(action) = view.compose_key(code, modifiers) {
+            request.send(action)?;
+        }
+        return Ok(Some(KeyOutcome::Redraw));
+    }
+    if view.filter_edit.is_some() {
+        view.filter_key(code, modifiers);
+        return Ok(Some(KeyOutcome::Redraw));
+    }
+    if view.choose_harness.is_some() {
+        let harness = match code {
+            KeyCode::Enter | KeyCode::Char('p') => Some(Harness::Pi),
+            KeyCode::Char('c') => Some(Harness::Codex),
+            KeyCode::Char('a') => Some(Harness::Agy),
+            KeyCode::Esc => None,
+            _ => return Ok(Some(KeyOutcome::Skip)),
+        };
+        if let (Some((project, primary)), Some(harness)) = (view.choose_harness.take(), harness) {
+            if primary {
+                view.confirm = Some((project, Confirmation::FreshPrimary(harness)));
+            } else {
+                send_pending(request, view, project, Request::NewAgent(harness))?;
+            }
+        }
+        return Ok(Some(KeyOutcome::Redraw));
+    }
+    if view.confirm.is_some() {
+        match code {
+            KeyCode::Enter | KeyCode::Char('y') => {
+                if let Some((project, confirm)) = view.confirm.take() {
+                    let action = match confirm {
+                        Confirmation::FreshPrimary(harness) => Request::FreshPrimary(harness),
+                        Confirmation::Stop(id) => Request::Stop(id),
+                        Confirmation::Delete(id) => Request::Delete(id),
+                    };
+                    send_pending(request, view, project, action)?;
+                }
+            }
+            KeyCode::Esc | KeyCode::Char('n' | 'q') => view.confirm = None,
+            _ => return Ok(Some(KeyOutcome::Skip)),
+        }
+        return Ok(Some(KeyOutcome::Redraw));
+    }
+    Ok(None)
+}
+
+fn handle_key(
+    screen: &mut Screen,
+    views: &mut WorkspaceViews,
+    request: &mpsc::Sender<ScopedRequest>,
+    code: KeyCode,
+    modifiers: KeyModifiers,
+) -> Result<KeyOutcome> {
+    let view = views.active_mut();
+    if let Some(outcome) = handle_modal_key(view, request, code, modifiers)? {
+        return Ok(outcome);
+    }
+    match code {
+        KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => {
+            return Ok(KeyOutcome::Quit);
+        }
+        KeyCode::Char('q') => return Ok(KeyOutcome::Quit),
+        KeyCode::Char('j') | KeyCode::Down => {
+            view.selected = (view.selected + 1).min(view.visible.len().saturating_sub(1));
+            return Ok(KeyOutcome::Redraw);
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            view.selected = view.selected.saturating_sub(1);
+            return Ok(KeyOutcome::Redraw);
+        }
+        KeyCode::Char('/') => {
+            view.filter_edit = Some(FilterEdit {
+                previous: view.filter.clone(),
+                selected_key: view.selected_row().map(|row| row.key.clone()),
+            });
+            return Ok(KeyOutcome::Redraw);
+        }
+        KeyCode::Esc if !view.filter.is_empty() => {
+            let selected = view.selected_row().map(|row| row.key.clone());
+            view.filter.clear();
+            view.refresh_visible(selected.as_deref());
+            return Ok(KeyOutcome::Redraw);
+        }
+        KeyCode::Char('h') if view.expanded.is_some() => {
+            view.expand_selected(false);
+            return Ok(KeyOutcome::Redraw);
+        }
+        KeyCode::Char('l') if view.expanded.is_some() => {
+            view.expand_selected(true);
+            return Ok(KeyOutcome::Redraw);
+        }
+        KeyCode::Char('b') => {
+            view.jump_blocked();
+            return Ok(KeyOutcome::Redraw);
+        }
+        _ if view.pending => return Ok(KeyOutcome::Skip),
+        _ => {}
+    }
+
+    match code {
+        KeyCode::Char('p') => views.toggle_overview(),
+        KeyCode::Esc if view.expanded.is_some() => views.close_overview(),
+        KeyCode::Char('s') => view.compose(),
+        KeyCode::Char('R') => view.rename(),
+        KeyCode::Char('n' | 'N') => {
+            if let Some(project) = view.action_project() {
+                view.choose_harness = Some((project, code == KeyCode::Char('N')));
+            }
+        }
+        KeyCode::Char('x') => view.stop(),
+        KeyCode::Char('d') => view.delete(),
+        KeyCode::Char('P') => {
+            if let Some((project, id)) =
+                view.selected_managed("Select a managed agent to make primary.")
+            {
+                send_pending(request, view, project, Request::Promote(id))?;
+            }
+        }
+        KeyCode::Char('e') => {
+            let Some(project) = view.action_project() else {
+                view.message = "Select a project to open its primary.".into();
+                return Ok(KeyOutcome::Redraw);
+            };
+            let primary = view
+                .rows
+                .iter()
+                .find(|row| row.project == project && row.is_primary)
+                .map(|row| (row.key.clone(), row.terminal.clone()));
+            let address = primary.as_ref().and_then(|(_, addr)| addr.clone());
+            if let Some((key, Some(_))) = &primary {
+                view.reveal_row(&project, key);
+            }
+            open_or_attach(
+                screen,
+                views,
+                request,
+                address,
+                project,
+                Request::OpenPrimary,
+            )?;
+        }
+        KeyCode::Enter => {
+            let Some(row) = view.selected_row().cloned() else {
+                return Ok(KeyOutcome::Redraw);
+            };
+            if let Target::Project { available } = row.target {
+                if available {
+                    views.focus(row.project);
+                } else {
+                    view.message = "Project path is unavailable.".into();
+                }
+            } else {
+                open_or_attach(
+                    screen,
+                    views,
+                    request,
+                    row.terminal,
+                    row.project,
+                    Request::Open(row.target),
+                )?;
+            }
+        }
+        _ => return Ok(KeyOutcome::Skip),
+    }
+    Ok(KeyOutcome::Redraw)
 }
 
 pub fn run(
@@ -679,178 +775,11 @@ pub fn run(
             Event::Key(key) if key.kind != KeyEventKind::Release => key,
             _ => continue,
         };
-        let view = views.active_mut();
-        if view.draft.is_some() {
-            if let Some(action) = view.compose_key(key.code, key.modifiers) {
-                request.send(action)?;
-            }
-        } else if view.filter_edit.is_some() {
-            view.filter_key(key.code, key.modifiers);
-        } else if view.choose_harness.is_some() {
-            let harness = match key.code {
-                KeyCode::Enter | KeyCode::Char('p') => Some(Harness::Pi),
-                KeyCode::Char('c') => Some(Harness::Codex),
-                KeyCode::Char('a') => Some(Harness::Agy),
-                KeyCode::Esc => None,
-                _ => continue,
-            };
-            if let (Some((project, primary)), Some(harness)) = (view.choose_harness.take(), harness)
-            {
-                if primary {
-                    view.confirm = Some((project, Confirmation::FreshPrimary(harness)));
-                } else {
-                    request.send(ScopedRequest {
-                        project,
-                        action: Request::NewAgent(harness),
-                    })?;
-                    view.pending = true;
-                    view.message.clear();
-                }
-            }
-        } else if view.confirm.is_some() {
-            match key.code {
-                KeyCode::Enter | KeyCode::Char('y') => {
-                    if let Some((project, confirm)) = view.confirm.take() {
-                        request.send(ScopedRequest {
-                            project,
-                            action: match confirm {
-                                Confirmation::FreshPrimary(harness) => {
-                                    Request::FreshPrimary(harness)
-                                }
-                                Confirmation::Stop(id) => Request::Stop(id),
-                                Confirmation::Delete(id) => Request::Delete(id),
-                            },
-                        })?;
-                    }
-                    view.pending = true;
-                    view.message.clear();
-                }
-                KeyCode::Esc | KeyCode::Char('n' | 'q') => view.confirm = None,
-                _ => continue,
-            }
-        } else {
-            match key.code {
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
-                KeyCode::Char('q') => break,
-                KeyCode::Char('j') | KeyCode::Down => {
-                    view.selected = (view.selected + 1).min(view.visible.len().saturating_sub(1))
-                }
-                KeyCode::Char('k') | KeyCode::Up => view.selected = view.selected.saturating_sub(1),
-                KeyCode::Char('/') => {
-                    view.filter_edit = Some(FilterEdit {
-                        previous: view.filter.clone(),
-                        selected_key: view.selected_row().map(|row| row.key.clone()),
-                    });
-                }
-                KeyCode::Esc if !view.filter.is_empty() => {
-                    let selected = view.selected_row().map(|row| row.key.clone());
-                    view.filter.clear();
-                    view.refresh_visible(selected.as_deref());
-                }
-                KeyCode::Char('p') if !view.pending => views.toggle_overview(),
-                KeyCode::Esc if !view.pending && view.expanded.is_some() => views.close_overview(),
-                KeyCode::Char('h') if view.expanded.is_some() => view.expand_selected(false),
-                KeyCode::Char('l') if view.expanded.is_some() => view.expand_selected(true),
-                KeyCode::Char('b') => view.jump_blocked(),
-                KeyCode::Char('s') if !view.pending => view.compose(),
-                KeyCode::Char('R') if !view.pending => view.rename(),
-                KeyCode::Char('n' | 'N') if !view.pending => {
-                    if let Some(project) = view.action_project() {
-                        view.choose_harness = Some((project, key.code == KeyCode::Char('N')));
-                    }
-                }
-                KeyCode::Char('x') if !view.pending => view.stop(),
-                KeyCode::Char('d') if !view.pending => view.delete(),
-                KeyCode::Char('P') if !view.pending => {
-                    if let Some(Row {
-                        target: Target::Agent(id),
-                        project,
-                        ..
-                    }) = view.selected_row()
-                    {
-                        request.send(ScopedRequest {
-                            project: project.clone(),
-                            action: Request::Promote(id.clone()),
-                        })?;
-                        view.pending = true;
-                        view.message.clear();
-                    } else {
-                        view.message = "Select a managed agent to make primary.".into();
-                    }
-                }
-                KeyCode::Char('e') if !view.pending => {
-                    if let Some(project) = view.action_project() {
-                        if let Some((key, address)) = view
-                            .rows
-                            .iter()
-                            .find(|row| row.project == project && row.is_primary)
-                            .and_then(|row| {
-                                row.terminal
-                                    .as_ref()
-                                    .map(|address| (row.key.clone(), address.clone()))
-                            })
-                        {
-                            view.reveal_row(&project, &key);
-                            view.message.clear();
-                            attach_optimistic(
-                                &mut screen,
-                                &mut views,
-                                &request,
-                                &address,
-                                ScopedRequest {
-                                    project,
-                                    action: Request::OpenPrimary,
-                                },
-                            )?;
-                        } else {
-                            request.send(ScopedRequest {
-                                project,
-                                action: Request::OpenPrimary,
-                            })?;
-                            view.pending = true;
-                            view.message.clear();
-                        }
-                    } else {
-                        view.message = "Select a project to open its primary.".into();
-                    }
-                }
-                KeyCode::Enter if !view.pending => {
-                    if let Some(row) = view.selected_row() {
-                        if let Target::Project { available } = row.target {
-                            if available {
-                                let project = row.project.clone();
-                                views.focus(project);
-                            } else {
-                                view.message = "Project path is unavailable.".into();
-                            }
-                        } else if let Some(address) = row.terminal.clone() {
-                            let project = row.project.clone();
-                            let target = row.target.clone();
-                            view.message.clear();
-                            attach_optimistic(
-                                &mut screen,
-                                &mut views,
-                                &request,
-                                &address,
-                                ScopedRequest {
-                                    project,
-                                    action: Request::Open(target),
-                                },
-                            )?;
-                        } else {
-                            request.send(ScopedRequest {
-                                project: row.project.clone(),
-                                action: Request::Open(row.target.clone()),
-                            })?;
-                            view.pending = true;
-                            view.message.clear();
-                        }
-                    }
-                }
-                _ => continue,
-            }
+        match handle_key(&mut screen, &mut views, &request, key.code, key.modifiers)? {
+            KeyOutcome::Redraw => dirty = true,
+            KeyOutcome::Skip => continue,
+            KeyOutcome::Quit => break,
         }
-        dirty = true;
     }
     Ok(())
 }
@@ -976,19 +905,5 @@ mod tests {
         view.delete();
         assert!(view.confirm.is_none());
         assert_eq!(view.message, "Select a managed agent to delete.");
-    }
-
-    #[test]
-    fn optimistic_attach_falls_back_only_on_fast_failure() {
-        use std::os::unix::process::ExitStatusExt;
-
-        let ok = Ok(ExitStatus::from_raw(0));
-        let failed = Ok(ExitStatus::from_raw(1 << 8));
-        let err = Err(anyhow::anyhow!("boom"));
-
-        assert!(!should_fallback_attach(Duration::from_millis(50), &ok));
-        assert!(should_fallback_attach(Duration::from_millis(50), &failed));
-        assert!(should_fallback_attach(Duration::from_millis(50), &err));
-        assert!(!should_fallback_attach(OPTIMISTIC_FALLBACK_WINDOW, &failed));
     }
 }

@@ -77,7 +77,7 @@ fn parse_args(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Dele
                 let value = args
                     .next()
                     .context("--harness requires pi, codex, or agy")?;
-                harness = Some(parse_harness(
+                harness = Some(Harness::parse_slug(
                     value
                         .to_str()
                         .context("--harness must be pi, codex, or agy")?,
@@ -97,18 +97,9 @@ fn parse_args(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Dele
     })
 }
 
-fn parse_harness(value: &str) -> Result<Harness> {
-    match value {
-        "pi" => Ok(Harness::Pi),
-        "codex" => Ok(Harness::Codex),
-        "agy" => Ok(Harness::Agy),
-        other => bail!("unsupported harness {other}; expected pi, codex, or agy"),
-    }
-}
-
 fn detect_harness() -> Harness {
     if let Ok(slug) = env::var("PENDRAGON_HARNESS")
-        && let Ok(harness) = parse_harness(&slug)
+        && let Ok(harness) = Harness::parse_slug(&slug)
     {
         return harness;
     }

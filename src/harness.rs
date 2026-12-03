@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -15,12 +15,20 @@ pub enum Harness {
 }
 
 impl Harness {
-    pub fn from_field(value: &Value) -> Self {
-        match value.as_str() {
-            Some("codex") => Self::Codex,
-            Some("agy") => Self::Agy,
-            _ => Self::Pi,
+    pub fn parse_slug(slug: &str) -> Result<Self> {
+        match slug {
+            "pi" => Ok(Self::Pi),
+            "codex" => Ok(Self::Codex),
+            "agy" => Ok(Self::Agy),
+            other => bail!("unsupported harness {other}; expected pi, codex, or agy"),
         }
+    }
+
+    pub fn from_field(value: &Value) -> Self {
+        value
+            .as_str()
+            .and_then(|slug| Self::parse_slug(slug).ok())
+            .unwrap_or(Self::Pi)
     }
 
     pub fn slug(self) -> &'static str {
@@ -176,10 +184,7 @@ pub fn write_hook_report(
         "harness": harness.slug(),
         "session": {"id": id, "path": resolved_path},
     });
-    let mut temporary = report.clone();
-    temporary.push(format!(".{}.tmp", std::process::id()));
-    fs::write(&temporary, serde_json::to_vec(&record)?)?;
-    fs::rename(temporary, report)?;
+    write_atomic(Path::new(&report), &serde_json::to_vec(&record)?)?;
     Ok(true)
 }
 
@@ -365,15 +370,23 @@ pub fn install_skill_set(skills_dir: &Path, harness: Harness) -> Result<()> {
     Ok(())
 }
 
-fn write_if_changed(path: &Path, contents: &[u8]) -> Result<()> {
-    if fs::read(path).is_ok_and(|installed| installed == contents) {
-        return Ok(());
-    }
+pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let temporary = path.with_extension(format!("md.{}.tmp", std::process::id()));
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("Missing file name for atomic write")?;
+    let temporary = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
     fs::write(&temporary, contents)?;
     fs::rename(temporary, path)?;
     Ok(())
+}
+
+pub fn write_if_changed(path: &Path, contents: &[u8]) -> Result<()> {
+    if fs::read(path).is_ok_and(|installed| installed == contents) {
+        return Ok(());
+    }
+    write_atomic(path, contents)
 }

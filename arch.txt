@@ -1,0 +1,193 @@
+PENDRAGON ARCHITECTURE
+======================
+
+Pendragon manages persistent Pi, Codex CLI, and Antigravity (agy) agent terminals
+across Git worktrees/directories via a Ratatui TUI backed by Herdr Core (`hc`) and
+local SQLite state (`$XDG_STATE_HOME/pendragon`, default `~/.local/state/pendragon`).
+
+
+1. SYSTEM OVERVIEW
+------------------
+
+                           +-----------------------------------+
+                           |            src/main.rs            |
+                           | CLI dispatch & startup installers |
+                           +-----------------------------------+
+                             |               |               |
+        default / --project  |   --codex-hook|               | --delegate
+                             |   --agy-hook  |               | --delete-subagent
+                             v               v               v
+                     +---------------+  +---------+   +--------------+
+                     |  UI + Worker  |  |  Hooks  |   | delegate.rs  |
+                     +---------------+  +---------+   +--------------+
+                             |               |               |
+                             |               v               |
+                             |    session-<token>.json       |
+                             |       (via harness.rs)        |
+                             |               ^               |
+                             v               |               v
+  +----------------------------------------------------------------------------+
+  |                              HERDR CORE (`hc`)                             |
+  |  Owns persistent PTY terminals (`pdagent-*` and delegated child terminals) |
+  +----------------------------------------------------------------------------+
+        ^                    ^                    ^                    ^
+        |                    |                    |                    |
+  +-----------+       +-------------+      +-------------+      +-------------+
+  |  Pi CLI   |       |  Codex CLI  |      |   Agy CLI   |      |  Subagents  |
+  | extension |       | hooks+skill |      | hooks+skill |      | (leaf Core  |
+  | (.ts)     |       |             |      |             |      |  terminals) |
+  +-----------+       +-------------+      +-------------+      +-------------+
+
+
+2. RUNTIME LAYERS (UI <-> WORKER <-> MANAGER <-> STORE / CORE)
+--------------------------------------------------------------
+
+  +--------------------------------------------------------------------------+
+  | UI THREAD                                                                |
+  |   src/ui.rs             View state, modal/filter/compose/key dispatch    |
+  |   src/ui/workspaces.rs  Multi-project tree (`WorkspaceViews`), overview  |
+  |   src/ui/screen.rs      Terminal suspend/resume, optimistic attach       |
+  |   src/pty.rs            Child PTY proxy (`openpty`) + `AltScreenFilter`  |
+  +--------------------------------------------------------------------------+
+          |                                                    ^
+          | mpsc::Sender<ScopedRequest>                        | mpsc::Receiver<Update>
+          | (Open, OpenPrimary, NewAgent,                      | (Rows, Open, Sent)
+          |  FreshPrimary, Stop, Delete,                       |
+          |  Rename, Promote, Send, Refresh)                   |
+          v                                                    |
+  +--------------------------------------------------------------------------+
+  | BACKGROUND WORKER (`src/worker.rs`)                                      |
+  |   - Polls `hc ls --all` + `Manager::rows` every 2s                       |
+  |   - Dispatches user actions via `Manager`                                |
+  |   - Sends `Update::Open` / `Update::Sent` BEFORE refreshing `Rows`       |
+  +--------------------------------------------------------------------------+
+          |
+          v
+  +--------------------------------------------------------------------------+
+  | MANAGER (`src/manager.rs`, `src/manager/launch.rs`, `src/manager/rows.rs`)|
+  |   manager.rs         open, stop_locked, delete_locked, send, wait_for_idle|
+  |   manager/launch.rs  launch, finish, recover_pending, reconcile_locked   |
+  |   manager/rows.rs    Project rows, `resuming_live` merge, `TerminalTree` |
+  +--------------------------------------------------------------------------+
+          |                               |
+          v                               v
+  +---------------------------+   +------------------------------------------+
+  | STORE (`src/store.rs`)    |   | CORE (`src/core.rs`)                     |
+  |   `flock` advisory lock   |   |   `hc(&["--json", ...])` CLI wrapper     |
+  |   `sqlite3` tables:       |   |   `list(label)` & `terminal_name(token)` |
+  |   - workspaces            |   +------------------------------------------+
+  |   - agents                |
+  |   - pending               |
+  +---------------------------+
+
+
+3. HOT-PATH ATTACH & FALLBACK (`Enter` / `e`)
+---------------------------------------------
+
+  Goal: Zero SQLite / `hc ls` / `hc get` / worker wait when entering a live agent.
+
+  User presses Enter or `e`
+     |
+     +-- Row has `terminal = Some(address)` (cached from last snapshot)
+     |     |
+     |     v
+     |   `screen::attach_optimistic()`
+     |     -> `screen.suspend()` (keeps raw mode + alternate screen active)
+     |     -> `pty::attach(address)` runs `hc attach` inside child `openpty`
+     |     -> `AltScreenFilter` strips `\x1b[?1049l`, `\x1b[?1047l`, `\x1b[?47l`
+     |        so `[detached from ...]` & startup output stay off outer scrollback
+     |     -> `screen.resume()`
+     |     |
+     |     +-- Clean exit OR attached >= 2s
+     |     |     -> `complete_attach()` sends `Request::Refresh` (non-blocking)
+     |     |
+     |     +-- Fast failure (< 2s and non-zero/error, e.g. terminal just exited)
+     |           -> Falls back to worker: `Request::Open` / `Request::OpenPrimary`
+     |           -> Shows `"Updating agent..."`, reconciles/resumes, attaches
+     |
+     +-- Row has `terminal = None` (exited, primary placeholder, or unresolved)
+           -> Sends `Request::Open` / `Request::OpenPrimary` to worker
+           -> Worker dispatches `Manager::open()`, sends `Update::Open` first,
+              then refreshes `Rows` in the background
+
+
+4. AGENT LAUNCH, HOOK RECONCILIATION & ROW PROJECTION
+-----------------------------------------------------
+
+  Launch / Resume (`manager/launch.rs`):
+    1. `store.reserve(id, token, make_primary, resume, harness)` writes `pending` row.
+    2. `hc run --bg --no-parent --name pdagent-<24 chars>` launches the harness.
+    3. Harness discovers its session:
+       - Pi (`assigns_session_id_at_launch = true`):
+           Extension (`src/pi_extension.ts`) seeds the session file and writes
+           `session-<token>.json` immediately.
+       - Codex / Agy (`assigns_session_id_at_launch = false`):
+           Hooks (`--codex-hook` / `--agy-hook` -> `write_hook_report()`) write
+           `session-<token>.json` once SessionStart or first prompt hook fires.
+    4. `reconcile_locked()` verifies `running(&details, &report)`, matches harness/ID,
+       verifies transcript (`Session::verify()`), then `commit_launch()`:
+       - Fresh launch: inserts into `agents`, deletes `pending` row.
+       - Resume (`resume = 1`): updates `agents.token/session/native_id`, deletes
+         `pending` row.
+
+  Row Projection (`manager/rows.rs`):
+    - Fresh live `pending` row (not yet in `agents`):
+        Emits `"<Harness> — pending session · Enter to attach and send first prompt"`
+        with `Target::Agent(id)` and `terminal = Some(address)`.
+    - Live `resume` row still in `pending` (e.g. `agy --resume` detached before hook):
+        Stored in `resuming_live` and merged into its existing `agents` row so no
+        duplicate row is shown.
+    - `agents` loop:
+        Emits one `agent_row` per agent with live terminal status (or `"exited · resume"`)
+        and appends indented `└─ <child>` rows via `TerminalTree` (`historical_parents`).
+    - Remaining live non-`pdagent-*` terminals appear as top-level `Target::Terminal`.
+
+
+5. HARNESS INTEGRATION & SUBAGENT DELEGATION
+--------------------------------------------
+
+  Startup (`src/main.rs`):
+    - `pi::install_extension`   -> `<state>/pendragon-session.ts`
+    - `codex::install_skills`   -> `$CODEX_HOME/skills/pendragon-{delegate,delete-subagent}/SKILL.md`
+                                   (renders `sandbox_permissions: "require_escalated"`)
+    - `agy::install_customizations`:
+        -> `~/.gemini/config/hooks.json` ("pendragon" hook entry)
+        -> `~/.gemini/config/skills/pendragon-{delegate,delete-subagent}/SKILL.md`
+           (renders `BypassSandbox: true`)
+
+  Spawning a subagent:
+    - Pi: `pendragon_delegate` extension tool calls `hc run --bg --outlive-parent`.
+    - Codex / Agy: runs `"$PENDRAGON_DELEGATE" --delegate --name <name>` (`src/delegate.rs`).
+    - Child runs as an unmanaged Core terminal with `--parent $HC_TERMINAL_ID`,
+      unsetting `PENDRAGON_*` hook/report/delegate env vars so children stay leaf terminals.
+
+  Deleting a subagent:
+    - Pi: `pendragon_delete_subagent` extension tool invokes `--delete-subagent`.
+    - Codex / Agy: runs `"$PENDRAGON_DELEGATE" --delete-subagent <address-or-name>`.
+    - `delegate::delete()` verifies ownership (`terminal.parent == $HC_TERMINAL_ID` or
+      same `pendragon-agent` label after resume), kills if live, and runs `hc rm`.
+
+
+6. MODULE MAP
+-------------
+
+  src/main.rs                    CLI flag routing (--project, hooks, delegate, delete)
+  src/project.rs                 Resolves Git worktree root or directory path
+  src/store.rs                   SQLite CLI + flock persistence & schema migrations
+  src/core.rs                    `hc --json` subprocess execution with timeout
+  src/harness.rs                 Shared `Harness`, `Session`, `Report`, atomic file I/O
+  src/pi.rs / pi_extension.ts    Pi extension install, session header/label/delete checks
+  src/codex.rs                   Codex hook, transcript label, delete, skill install
+  src/agy.rs                     Agy hook/skill install, hook parsing, label, delete
+  src/delegate.rs                `--delegate` & `--delete-subagent` CLI commands
+  src/pendragon_delegate.md      Template for `pendragon-delegate` SKILL.md
+  src/pendragon_delete_subagent.md  Template for `pendragon-delete-subagent` SKILL.md
+  src/manager.rs                 Manager API: open, stop, delete, auto-resume send
+  src/manager/launch.rs          Launch, polling, recovery, reconciliation, discard
+  src/manager/rows.rs            Row generation & Core parent/child terminal tree
+  src/manager/tests.rs           Manager lifecycle unit tests
+  src/worker.rs                  Background poll + prioritized action worker thread
+  src/pty.rs                     POSIX `openpty` proxy + `AltScreenFilter`
+  src/ui.rs                      Ratatui UI loop, view state, filters, keybindings
+  src/ui/screen.rs               Alternate-screen attach lifecycle & fallback logic
+  src/ui/workspaces.rs           Multi-workspace overview & per-project views

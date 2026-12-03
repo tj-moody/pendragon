@@ -1,4 +1,4 @@
-use crate::harness::{session_entries, task_text};
+use crate::harness::{session_entries, task_text, write_if_changed};
 use anyhow::{Result, ensure};
 use serde_json::Value;
 use std::{
@@ -12,15 +12,7 @@ pub fn extension_path(state: &Path) -> PathBuf {
 }
 
 pub fn install_extension(state: &Path) -> Result<()> {
-    let extension = extension_path(state);
-    let contents = include_bytes!("pi_extension.ts");
-    if fs::read(&extension).is_ok_and(|installed| installed == contents) {
-        return Ok(());
-    }
-    let temporary = state.join(format!("extension-{}.tmp", std::process::id()));
-    fs::write(&temporary, contents)?;
-    fs::rename(temporary, extension)?;
-    Ok(())
+    write_if_changed(&extension_path(state), include_bytes!("pi_extension.ts"))
 }
 
 pub fn matches_header(header: &Value, id: &str) -> bool {
