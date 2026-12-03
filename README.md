@@ -12,8 +12,8 @@ Without `--project`, the manager uses the current Git worktree or directory. Sta
 
 - **Enter** creates, resumes, or attaches to the selected agent.
 - **e** opens the primary for the current project, or for the selected row’s project in the all-projects tree. It starts the primary if needed.
-- **s** opens a message composer for the selected idle agent. Enter sends and Esc cancels. Attach to a blocked agent to answer its prompt.
-- **n** chooses a harness and starts a regular agent in the background. Enter or **p** selects Pi, and **c** selects Codex.
+- **s** opens a message composer for the selected agent (automatically resuming an exited managed agent). Enter sends and Esc cancels. Attach to a blocked agent to answer its prompt.
+- **n** chooses a harness and starts a regular agent in the background. Enter or **p** selects Pi, **c** selects Codex, and **a** selects Antigravity (`agy`).
 - **R** renames the selected managed agent. Enter saves, Esc cancels, and a blank name restores the automatic label.
 - **x** stops the selected agent’s terminal after confirmation. Enter resumes its saved conversation, including for the primary.
 - **d** permanently deletes the selected agent’s current conversation and removes the agent and its terminals after confirmation. For Pi, the conversation must live in the agent’s own session directory. Promote another agent with **P** before deleting the former primary.
@@ -75,6 +75,40 @@ timeout = 3
 Use **n**, **c** for a Codex helper, or **N**, **c**, Enter to make a Codex agent primary once verified. If you see a pending Codex row, select it and press Enter to attach. Review and trust the handlers in `/hooks`, then submit a prompt. Pendragon registers the agent after its session hook reports, even if the startup event was skipped.
 
 Codex uses your normal Codex account, model, and permission settings. Enter resumes by exact session UUID, and confirmed deletion uses Codex’s native delete command. Submit at least one prompt before stopping a new Codex conversation so Codex has persisted it. Blocked detection covers Codex permission requests exposed by its hooks.
+
+### Antigravity (`agy`) agents
+
+Install and sign in to Antigravity CLI (`agy`). When launching an `agy` agent, Pendragon automatically ensures a `"pendragon"` hook entry exists in `~/.gemini/config/hooks.json` (preserving any existing hooks and acting as a no-op outside Pendragon-launched `agy` terminals):
+
+```json
+{
+  "pendragon": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "test -z \"$PENDRAGON_AGY_HOOK\" && echo '{}' || \"$PENDRAGON_AGY_HOOK\" --agy-hook",
+        "timeout": 3
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "test -z \"$PENDRAGON_AGY_HOOK\" && echo '{}' || \"$PENDRAGON_AGY_HOOK\" --agy-hook",
+        "timeout": 3
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "test -z \"$PENDRAGON_AGY_HOOK\" && echo '{}' || \"$PENDRAGON_AGY_HOOK\" --agy-hook",
+        "timeout": 3
+      }
+    ]
+  }
+}
+```
+
+Use **n**, **a** for an Antigravity helper, or **N**, **a**, Enter to make an Antigravity agent primary once verified. Pendragon sets `AGY_CLI_OSC7501=on` so `agy` reports working, blocked, and idle status natively. Enter resumes via `agy --resume <id>`, and confirmed deletion uses `agy conversations clean --yes <id>`.
 
 ### Delegate from Pi
 

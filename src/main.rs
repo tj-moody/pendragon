@@ -1,5 +1,7 @@
+mod agy;
 mod codex;
 mod core;
+mod harness;
 mod manager;
 mod pi;
 mod project;
@@ -18,6 +20,7 @@ fn main() -> Result<()> {
         None => env::current_dir()?,
         Some("--project") => PathBuf::from(args.next().context("--project requires a directory")?),
         Some("--codex-hook") => return codex::hook(),
+        Some("--agy-hook") => return agy::hook(),
         Some("--help" | "-h") => {
             println!("agent [--project DIRECTORY]");
             return Ok(());

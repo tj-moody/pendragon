@@ -1,6 +1,6 @@
 use crate::{
+    harness::Harness,
     manager::{Activity, Request, Row, Target},
-    pi::Harness,
     worker::{ScopedRequest, Update},
 };
 use anyhow::Result;
@@ -522,7 +522,7 @@ impl View {
             } else if self.filter_edit.is_some() {
                 "enter apply   esc cancel"
             } else if self.choose_harness.is_some() {
-                "enter/p Pi   c Codex   esc cancel"
+                "enter/p Pi   c Codex   a Agy   esc cancel"
             } else if self.confirm.is_some() {
                 "enter/y confirm   esc cancel"
             } else if self.expanded.is_some() {
@@ -595,6 +595,7 @@ pub fn run(
             let harness = match key.code {
                 KeyCode::Enter | KeyCode::Char('p') => Some(Harness::Pi),
                 KeyCode::Char('c') => Some(Harness::Codex),
+                KeyCode::Char('a') => Some(Harness::Agy),
                 KeyCode::Esc => None,
                 _ => continue,
             };

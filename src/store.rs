@@ -1,4 +1,4 @@
-use crate::pi::Harness;
+use crate::harness::Harness;
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{

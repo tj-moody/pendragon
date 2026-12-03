@@ -1,7 +1,7 @@
 use super::{Activity, Manager, Row, Target, field};
 use crate::{
     core::{hc, terminal_name},
-    pi::{Harness, read_report},
+    harness::{Harness, read_report},
 };
 use anyhow::Result;
 use serde_json::Value;
@@ -67,7 +67,8 @@ impl Manager {
         let mut rows = self.primary_placeholder(&agents, "not started");
         let lock = self.store.lock().ok();
         for attempt in self.store.pending()? {
-            if Harness::from_field(&attempt["harness"]) != Harness::Codex {
+            let harness = Harness::from_field(&attempt["harness"]);
+            if harness.assigns_session_id_at_launch() {
                 continue;
             }
             let token = field(&attempt, "token")?;
@@ -84,8 +85,10 @@ impl Manager {
                     rows.push(Row {
                         project: self.store.project.clone(),
                         key: if resume { address.into() } else { id.into() },
-                        title: "Codex — pending session · Enter to attach and send first prompt"
-                            .into(),
+                        title: format!(
+                            "{} — pending session · Enter to attach and send first prompt",
+                            harness.name()
+                        ),
                         target: Target::Agent(id.into()),
                         activity: terminal["status"].as_str().unwrap_or_default().into(),
                         is_primary,
