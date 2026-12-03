@@ -10,12 +10,40 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const SKILLS: &[(&str, &[u8])] = &[
+    (
+        ".gemini/config/skills/pendragon-delegate/SKILL.md",
+        include_bytes!("pendragon_delegate.md"),
+    ),
+    (
+        ".gemini/config/skills/pendragon-delete-subagent/SKILL.md",
+        include_bytes!("pendragon_delete_subagent.md"),
+    ),
+];
+
 #[cfg_attr(test, allow(dead_code))]
-pub fn install_hook() -> Result<()> {
+pub fn install_customizations() -> Result<()> {
     let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
         return Ok(());
     };
-    install_hook_at(&home.join(".gemini/config/hooks.json"))
+    install_hook_at(&home.join(".gemini/config/hooks.json"))?;
+    for (rel_path, contents) in SKILLS {
+        install_skill_at(&home.join(rel_path), contents)?;
+    }
+    Ok(())
+}
+
+pub fn install_skill_at(path: &Path, contents: &[u8]) -> Result<()> {
+    if fs::read(path).is_ok_and(|installed| installed == contents) {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let temporary = path.with_extension(format!("md.{}.tmp", std::process::id()));
+    fs::write(&temporary, contents)?;
+    fs::rename(temporary, path)?;
+    Ok(())
 }
 
 pub fn install_hook_at(path: &Path) -> Result<()> {
@@ -205,6 +233,21 @@ mod tests {
         let second: Value = serde_json::from_slice(&fs::read(&hooks)?)?;
         assert_eq!(second["other"], json!({ "Stop": [] }));
         assert_eq!(second["pendragon"], parsed["pendragon"]);
+
+        let skill = dir.join("config/skills/pendragon-delegate/SKILL.md");
+        install_skill_at(&skill, include_bytes!("pendragon_delegate.md"))?;
+        let skill_text = fs::read_to_string(&skill)?;
+        assert!(skill_text.contains("name: pendragon-delegate"));
+        assert!(skill_text.contains("$PENDRAGON_DELEGATE"));
+
+        let delete_skill = dir.join("config/skills/pendragon-delete-subagent/SKILL.md");
+        install_skill_at(
+            &delete_skill,
+            include_bytes!("pendragon_delete_subagent.md"),
+        )?;
+        let delete_text = fs::read_to_string(&delete_skill)?;
+        assert!(delete_text.contains("name: pendragon-delete-subagent"));
+        assert!(delete_text.contains("--delete-subagent"));
 
         fs::remove_dir_all(dir)?;
         Ok(())

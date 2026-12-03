@@ -1,6 +1,7 @@
 mod agy;
 mod codex;
 mod core;
+mod delegate;
 mod harness;
 mod manager;
 mod pi;
@@ -21,6 +22,8 @@ fn main() -> Result<()> {
         Some("--project") => PathBuf::from(args.next().context("--project requires a directory")?),
         Some("--codex-hook") => return codex::hook(),
         Some("--agy-hook") => return agy::hook(),
+        Some("--delegate") => return delegate::run(),
+        Some("--delete-subagent") => return delegate::delete(),
         Some("--help" | "-h") => {
             println!("agent [--project DIRECTORY]");
             return Ok(());
@@ -36,6 +39,7 @@ fn main() -> Result<()> {
     let (state, id) = store::register(&root)?;
     let store = store::Store::new(state, id.clone())?;
     pi::install_extension(&store.state)?;
+    agy::install_customizations()?;
     let (requests, updates) = worker::start(store);
     ui::run(id, root, requests, updates)
 }

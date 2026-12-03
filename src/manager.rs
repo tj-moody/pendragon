@@ -514,8 +514,11 @@ impl Manager {
         let codex_report = format!("PENDRAGON_CODEX_REPORT={}", report.display());
         let agy_report = format!("PENDRAGON_AGY_REPORT={}", report.display());
         let executable = env::current_exe()?;
+        let delegate_bin = format!("PENDRAGON_DELEGATE={}", executable.display());
+        let harness_env = format!("PENDRAGON_HARNESS={}", harness.slug());
         let codex_hook = format!("PENDRAGON_CODEX_HOOK={}", executable.display());
         let agy_hook = format!("PENDRAGON_AGY_HOOK={}", executable.display());
+        argv.extend([delegate_bin.as_str(), harness_env.as_str()]);
         match harness {
             Harness::Pi => argv.extend([
                 "PI_PROGRAM_STATUS=1",
@@ -550,7 +553,7 @@ impl Manager {
             }
             Harness::Agy => {
                 #[cfg(not(test))]
-                crate::agy::install_hook()?;
+                crate::agy::install_customizations()?;
                 argv.extend([
                     "AGY_CLI_OSC7501=on",
                     &agy_report,

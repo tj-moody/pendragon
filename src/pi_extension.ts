@@ -45,6 +45,32 @@ function registerDelegation(pi: ExtensionAPI, parent: string) {
       };
     },
   });
+
+  const delegateBin = process.env.PENDRAGON_DELEGATE;
+  if (!delegateBin) return;
+
+  pi.registerTool({
+    name: "pendragon_delete_subagent",
+    label: "Delete a delegated subagent",
+    description: "Stop (if live) and remove a child subagent terminal spawned under this agent in Herdr Core.",
+    parameters: Type.Object({
+      target: Type.String({ description: "Child terminal address (for example t42) or terminal name", minLength: 1 }),
+    }),
+    executionMode: "sequential",
+    async execute(_id, { target }, signal) {
+      const trimmed = target.trim();
+      if (!trimmed) throw new Error("Enter a subagent address or name to delete.");
+      const result = await pi.exec(delegateBin, ["--delete-subagent", trimmed], { signal, timeout: 10_000 });
+      if (result.killed) throw new Error("Subagent deletion was interrupted.");
+      if (result.code !== 0) {
+        throw new Error(result.stderr.trim() || result.stdout.trim() || `Subagent deletion failed (${result.code}).`);
+      }
+      return {
+        content: [{ type: "text", text: result.stdout.trim() || `Deleted subagent ${trimmed}.` }],
+        details: { target: trimmed, parent },
+      };
+    },
+  });
 }
 
 export default function (pi: ExtensionAPI) {

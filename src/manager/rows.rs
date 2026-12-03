@@ -60,13 +60,14 @@ impl Manager {
         self.reconcile_ready_launch()?;
         let terminals = self.project_terminals()?;
         let agents = self.store.agents()?;
+        let pending = self.store.pending()?;
         let TerminalTree {
             mut children,
             historical_parents,
-        } = TerminalTree::load(&terminals, all, !agents.is_empty())?;
+        } = TerminalTree::load(&terminals, all, !agents.is_empty() || !pending.is_empty())?;
         let mut rows = self.primary_placeholder(&agents, "not started");
         let lock = self.store.lock().ok();
-        for attempt in self.store.pending()? {
+        for attempt in pending {
             let harness = Harness::from_field(&attempt["harness"]);
             if harness.assigns_session_id_at_launch() {
                 continue;
@@ -93,6 +94,11 @@ impl Manager {
                         activity: terminal["status"].as_str().unwrap_or_default().into(),
                         is_primary,
                     });
+                    if !resume && let Some(parents) = historical_parents.get(id) {
+                        for parent_address in parents {
+                            self.append_children(&mut rows, &mut children, parent_address, 1)?;
+                        }
+                    }
                 } else if terminal["state"] == "finished"
                     && terminal["reason"] != "spawn_pending"
                     && lock.is_some()

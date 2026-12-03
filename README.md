@@ -78,7 +78,7 @@ Codex uses your normal Codex account, model, and permission settings. Enter resu
 
 ### Antigravity (`agy`) agents
 
-Install and sign in to Antigravity CLI (`agy`). When launching an `agy` agent, Pendragon automatically ensures a `"pendragon"` hook entry exists in `~/.gemini/config/hooks.json` (preserving any existing hooks and acting as a no-op outside Pendragon-launched `agy` terminals):
+Install and sign in to Antigravity CLI (`agy`). On startup, Pendragon automatically ensures a `"pendragon"` hook entry exists in `~/.gemini/config/hooks.json` (preserving any existing hooks and acting as a no-op outside Pendragon-launched `agy` terminals):
 
 ```json
 {
@@ -108,13 +108,13 @@ Install and sign in to Antigravity CLI (`agy`). When launching an `agy` agent, P
 }
 ```
 
-Use **n**, **a** for an Antigravity helper, or **N**, **a**, Enter to make an Antigravity agent primary once verified. Pendragon sets `AGY_CLI_OSC7501=on` so `agy` reports working, blocked, and idle status natively. Enter resumes via `agy --resume <id>`, and confirmed deletion uses `agy conversations clean --yes <id>`.
+Use **n**, **a** for an Antigravity helper, or **N**, **a**, Enter to make an Antigravity agent primary once verified. Pendragon sets `AGY_CLI_OSC7501=on` so `agy` reports working, blocked, and idle status natively. Enter resumes via `agy --resume <id>`, and confirmed deletion uses `agy conversations clean --yes <id>`. Pendragon also installs global `pendragon-delegate` and `pendragon-delete-subagent` skills under `~/.gemini/config/skills/` so `agy` can spawn and clean up Core child terminals via `"$PENDRAGON_DELEGATE"`.
 
-### Delegate from Pi
+### Delegate from Pi or Antigravity
 
-A Core-backed Pi agent opened by Pendragon exposes the `pendragon_delegate` tool. Ask it to delegate a bounded task, for example, “Use `pendragon_delegate` to have a subagent read README.md and report how the project is tested.” The parent starts the child in the background and receives its Core terminal address.
+A Core-backed Pi agent opened by Pendragon exposes the `pendragon_delegate` and `pendragon_delete_subagent` tools, and a Core-backed `agy` agent has the global `pendragon-delegate` and `pendragon-delete-subagent` skills pointing at `"$PENDRAGON_DELEGATE" --delegate` and `"$PENDRAGON_DELEGATE" --delete-subagent`. Ask it to delegate a bounded task, for example, “Use `pendragon_delegate` to have a subagent read README.md and report how the project is tested.” The parent starts the child in the background and receives its Core terminal address, and can later clean it up with `pendragon-delete-subagent`.
 
-Detach to see the child beneath its parent. Enter attaches to the child, and **b** can select it when Core reports it blocked. The child keeps running if its parent stops. It is a Core terminal with its own Pi conversation, and it appears in the tree without creating a managed Pendragon agent record.
+Detach to see the child beneath its parent. Enter attaches to the child, and **b** can select it when Core reports it blocked. The child keeps running if its parent stops. It is a Core terminal with its own conversation, and it appears in the tree without creating a managed Pendragon agent record.
 
 Restart Pendragon with the rebuilt binary. It refreshes the extension on startup. Then start a new agent, or stop and reopen an existing agent to load the tool into Pi.
 
