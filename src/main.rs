@@ -1,3 +1,4 @@
+mod codex;
 mod core;
 mod manager;
 mod pi;
@@ -16,6 +17,7 @@ fn main() -> Result<()> {
     let path = match args.next().as_deref().and_then(|v| v.to_str()) {
         None => env::current_dir()?,
         Some("--project") => PathBuf::from(args.next().context("--project requires a directory")?),
+        Some("--codex-hook") => return codex::hook(),
         Some("--help" | "-h") => {
             println!("agent [--project DIRECTORY]");
             return Ok(());
@@ -29,7 +31,8 @@ fn main() -> Result<()> {
     );
     let root = project::resolve(&path)?;
     let (state, id) = store::register(&root)?;
-    let manager = manager::Manager::new(root.clone(), store::Store::new(state, id)?);
-    let (requests, updates) = worker::start(manager);
-    ui::run(&root, requests, updates)
+    let store = store::Store::new(state, id.clone())?;
+    pi::install_extension(&store.state)?;
+    let (requests, updates) = worker::start(store);
+    ui::run(id, root, requests, updates)
 }

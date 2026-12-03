@@ -4,9 +4,57 @@ use serde_json::Value;
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
-    path::Path,
+    path::{Path, PathBuf},
 };
+
+pub fn extension_path(state: &Path) -> PathBuf {
+    state.join("pendragon-session.ts")
+}
+
+pub fn install_extension(state: &Path) -> Result<()> {
+    let extension = extension_path(state);
+    let contents = include_bytes!("pi_extension.ts");
+    if fs::read(&extension).is_ok_and(|installed| installed == contents) {
+        return Ok(());
+    }
+    let temporary = state.join(format!("extension-{}.tmp", std::process::id()));
+    fs::write(&temporary, contents)?;
+    fs::rename(temporary, extension)?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Harness {
+    Pi,
+    Codex,
+}
+
+impl Harness {
+    pub fn from_field(value: &Value) -> Self {
+        if value == "codex" {
+            Self::Codex
+        } else {
+            Self::Pi
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Pi => "pi",
+            Self::Codex => "codex",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Pi => "Pi",
+            Self::Codex => "Codex",
+        }
+    }
+}
+
 pub struct Session {
+    pub harness: Harness,
     pub path: String,
     pub id: String,
 }
@@ -19,15 +67,16 @@ pub struct Report {
 
 pub fn read_report(path: &Path) -> Result<Report> {
     let report: Value =
-        serde_json::from_slice(&fs::read(path).context("Pi session report is unavailable")?)?;
+        serde_json::from_slice(&fs::read(path).context("Agent session report is unavailable")?)?;
     let session = &report["session"];
     Ok(Report {
         terminal: field(&report, "terminal")?.into(),
-        pid: report["pid"].as_u64().context("Missing Pi process ID")?,
+        pid: report["pid"].as_u64().context("Missing agent process ID")?,
         session: if session.is_null() {
             None
         } else {
             Some(Session {
+                harness: Harness::from_field(&report["harness"]),
                 path: field(session, "path")?.into(),
                 id: field(session, "id")?.into(),
             })
@@ -54,8 +103,29 @@ impl Session {
         (&mut file).take(WINDOW).read_to_end(&mut head).ok()?;
         let mut entries = session_entries(&head);
         let header = entries.next()?;
-        if header["type"] != "session" || header["id"] != self.id {
+        if !self.matches_header(&header) {
             return None;
+        }
+        if self.harness == Harness::Codex {
+            return entries.find_map(|entry| {
+                let payload = &entry["payload"];
+                if entry["type"] == "event_msg" && payload["type"] == "user_message" {
+                    return payload["message"].as_str().and_then(task_text);
+                }
+                if entry["type"] != "response_item"
+                    || payload["type"] != "message"
+                    || payload["role"] != "user"
+                {
+                    return None;
+                }
+                payload["content"].as_array()?.iter().find_map(|item| {
+                    let text = item["text"].as_str()?;
+                    (!text.starts_with("# AGENTS.md instructions")
+                        && !text.starts_with("<environment_context>"))
+                    .then_some(text)
+                    .and_then(task_text)
+                })
+            });
         }
 
         // A session can acquire an explicit name long after the opening prompt.
@@ -71,10 +141,28 @@ impl Session {
         session_name(entries.clone()).or_else(|| entries.find_map(|entry| opening_prompt(&entry)))
     }
 
+    fn matches_header(&self, header: &Value) -> bool {
+        match self.harness {
+            Harness::Pi => header["type"] == "session" && header["id"] == self.id,
+            Harness::Codex => {
+                header["type"] == "session_meta" && header["payload"]["id"] == self.id
+            }
+        }
+    }
+
     pub fn verify(&self) -> Result<bool> {
+        if self.harness == Harness::Codex {
+            ensure!(
+                crate::codex::valid_id(&self.id),
+                "Invalid Codex session UUID"
+            );
+            // Codex may report its UUID before a transcript is materialized.
+            if self.path.is_empty() || !Path::new(&self.path).exists() {
+                return Ok(true);
+            }
+        }
         let path = &self.path;
-        let id = self.id.as_str();
-        ensure!(Path::new(path).is_absolute(), "Invalid Pi session path");
+        ensure!(Path::new(path).is_absolute(), "Invalid agent session path");
         let file = match fs::File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -84,8 +172,8 @@ impl Session {
         BufReader::new(file).read_line(&mut header)?;
         let header: Value = serde_json::from_str(&header)?;
         ensure!(
-            header["type"] == "session" && header["id"] == id,
-            "Pi session header does not match its recorded ID"
+            self.matches_header(&header),
+            "Session header does not match its recorded ID"
         );
         Ok(true)
     }

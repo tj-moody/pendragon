@@ -44,7 +44,7 @@ Use Herdr Core (`hc`) as the terminal runtime and Pi as the initial coding harne
 
 ### Switch projects (uncommon)
 
-Press `p` to open a compact project picker, filter using `/`, and select with Enter. Escape returns to the current project. Project selection is scoped to the manager instance; launching again uses CWD.
+Press `p` to open the all-projects tree. The current project starts expanded. Use `h` to collapse and `l` to expand groups, `/` to filter, and Enter on a project heading to focus it. Escape returns to the focused view. Agent actions in the tree use the selected row’s project. Launching again uses CWD.
 
 ## 3. UI specification
 
@@ -95,6 +95,7 @@ Render management using an alternate screen. Before terminal attachment, release
 | gg / G | First / last selectable row |
 | Ctrl+d / Ctrl+u | Half-page down / up |
 | Enter | Attach, or create/resume when necessary |
+| e | Open the primary for the focused project or selected project in the tree |
 | n | Create helper agent |
 | N | New primary conversation |
 | P | Make the selected managed agent primary |
@@ -103,12 +104,12 @@ Render management using an alternate screen. Before terminal attachment, release
 | i | Interrupt current agent turn |
 | r | Resume selected exited managed agent |
 | R | Rename selected managed agent |
-| x | Stop selected terminal, with confirmation |
+| x | Stop selected managed agent, with confirmation |
 | d | Delete selected managed agent and its session and terminals, with confirmation |
 | / | Filter rows |
 | Esc | Dismiss dialog/filter; otherwise no effect |
 | b | Next blocked agent |
-| p | Project picker |
+| p | All-projects tree |
 | ? | Help |
 | q | Quit manager without stopping terminals |
 | Ctrl+Backslash | Native detach in terminal mode |
@@ -132,7 +133,7 @@ Recommended implementation: Rust, Ratatui, Crossterm, Tokio, Serde, and SQLite (
 Suggested modules:
 - `app`: UI state, selection, dialogs, actions and reducer.
 - `ui`: view rendering and keymap.
-- `project`: CWD resolution, project picker and project registration.
+- `project`: CWD resolution, all-projects tree and project registration.
 - `runtime`: Herdr Core client, terminal lifecycle and status.
 - `harness`: Pi adapter and future harness abstraction.
 - `store`: migrations and durable metadata.
@@ -179,8 +180,8 @@ The manager must not stop or restart the global Core server. Native terminals an
 - When a launch might have succeeded despite an error, reconcile the runtime before retrying. Never blindly repeat a launch or prompt.
 - For blocked agents, show the state and let the user attach to resolve it; do not force-send through blocked prompts.
 - Closing the manager or detaching is never a terminal stop operation.
-- `x` stops the selected, confirmed terminal and preserves the agent and its conversation. Core's configured parent lifecycle still applies.
-- `d` targets the selected managed agent. Confirm deletion of its Pi session and all terminal records associated with that agent, including any that still need to be stopped. Clear its primary designation if applicable and remove its logical record and row. Child agents are separate deletion targets. Track incomplete deletion so it can be retried, and discard the logical record once cleanup succeeds.
+- `x` stops the selected managed agent after confirmation and preserves the agent and its conversation. Core's configured parent lifecycle still applies.
+- `d` targets the selected managed agent. Require another agent to be promoted before deleting the primary. Confirm deletion of the current Pi session in the selected agent’s session directory and all terminal records associated with that agent, including any that still need to be stopped. Clear its primary designation if applicable and remove its logical record and row. Child agents are separate deletion targets. Track incomplete deletion so it can be retried, and discard the logical record once cleanup succeeds.
 
 ## 6. Pi-first harness adapter
 
@@ -267,7 +268,7 @@ Discover runtime descendants of every managed parent. Runtime-only children use 
 - Render native live status and child relationships.
 - Create helpers in the background and list shells created through the manager.
 - Attach to listed terminals and support send, interrupt, and stop through Core. Support confirmed deletion of a managed agent across Pi, Core, and the store.
-- Add filter, blocked navigation, project picker and help.
+- Add filter, blocked navigation, all-projects tree and help.
 - Refresh from runtime events where available, with polling as a fallback. Reconnect and reconcile.
 
 ### M3 — Harden and document

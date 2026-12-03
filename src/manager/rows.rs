@@ -1,9 +1,9 @@
 use super::{Activity, Manager, Row, Target, field};
 use crate::{
     core::{hc, terminal_name},
-    pi::read_report,
+    pi::{Harness, read_report},
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -13,14 +13,10 @@ struct TerminalTree {
 }
 
 impl TerminalTree {
-    fn load(terminals: &[Value], has_agents: bool) -> Result<Self> {
+    fn load(terminals: &[Value], all: &[Value], has_agents: bool) -> Result<Self> {
         let mut children = HashMap::<String, Vec<Value>>::new();
         if has_agents {
-            let all = hc(&["ls", "--all"])?;
-            for terminal in all["terminals"]
-                .as_array()
-                .context("Missing terminal list")?
-            {
+            for terminal in all {
                 if let Some(parent) = terminal["parent"].as_str() {
                     children
                         .entry(parent.into())
@@ -60,30 +56,48 @@ impl TerminalTree {
 }
 
 impl Manager {
-    pub fn rows(&self) -> Result<Vec<Row>> {
-        let agents = self.store.agents()?;
+    pub fn rows(&self, all: &[Value]) -> Result<Vec<Row>> {
+        self.reconcile_ready_launch()?;
         let terminals = self.project_terminals()?;
+        let agents = self.store.agents()?;
         let TerminalTree {
             mut children,
             historical_parents,
-        } = TerminalTree::load(&terminals, !agents.is_empty())?;
-        let mut rows = Vec::new();
-        if !agents.iter().any(|a| a["primary_agent"] == 1) {
-            rows.push(Row {
-                key: "primary".into(),
-                title: "primary — not started".into(),
-                target: Target::Primary,
-                activity: Activity::Other,
-            });
-        }
+        } = TerminalTree::load(&terminals, all, !agents.is_empty())?;
+        let mut rows = self.primary_placeholder(&agents, "not started");
         let lock = self.store.lock().ok();
+        if let Some(attempt) = self.store.pending()?.first()
+            && Harness::from_field(&attempt["harness"]) == Harness::Codex
+        {
+            let token = field(attempt, "token")?;
+            let name = terminal_name(token);
+            if let Some(terminal) = terminals.iter().find(|terminal| terminal["name"] == name) {
+                let address = field(terminal, "address")?;
+                if terminal["state"] == "live" {
+                    rows.push(Row {
+                        project: self.store.project.clone(),
+                        key: if attempt["resume"] == 1 {
+                            address.into()
+                        } else {
+                            field(attempt, "id")?.into()
+                        },
+                        title: "Codex — pending session · Enter to attach and send first prompt"
+                            .into(),
+                        target: Target::Terminal(address.into()),
+                        activity: terminal["status"].as_str().unwrap_or_default().into(),
+                        is_primary: false,
+                    });
+                } else if terminal["state"] == "finished"
+                    && terminal["reason"] != "spawn_pending"
+                    && lock.is_some()
+                    && !self.report(token).exists()
+                {
+                    self.store.clear_pending(token)?;
+                }
+            }
+        }
         for agent in &agents {
             let id = field(agent, "id")?;
-            let name = if agent["primary_agent"] == 1 {
-                "primary".to_owned()
-            } else {
-                format!("Pi {}", &id[..6])
-            };
             let expected = terminal_name(field(agent, "token")?);
             let live = terminals
                 .iter()
@@ -96,6 +110,7 @@ impl Manager {
             let mut task = None;
             if let Ok(report) = association
                 && let Some(session) = report.session
+                && session.harness == Harness::from_field(&agent["harness"])
             {
                 task = session.task_label();
                 if agent["session"] != session.path || agent["native_id"] != session.id {
@@ -113,21 +128,10 @@ impl Manager {
             } else {
                 status = "session unresolved";
             }
-            rows.push(Row {
-                key: id.into(),
-                title: match task {
-                    Some(task) if agent["primary_agent"] == 1 => {
-                        format!("primary: {task} — {status}")
-                    }
-                    Some(task) => format!("{task} — {status}"),
-                    None => format!("{name} — {status}"),
-                },
-                target: Target::Agent(id.into()),
-                activity,
-            });
+            rows.push(self.agent_row(agent, status, activity, task.as_deref())?);
             if let Some(parents) = historical_parents.get(id) {
                 for address in parents {
-                    Self::append_children(&mut rows, &mut children, address, 1)?;
+                    self.append_children(&mut rows, &mut children, address, 1)?;
                 }
             }
         }
@@ -150,6 +154,7 @@ impl Manager {
                 }
                 let status = terminal["status"].as_str().unwrap_or("unknown");
                 rows.push(Row {
+                    project: self.store.project.clone(),
                     key: address.into(),
                     title: format!(
                         "{} — {status}",
@@ -157,13 +162,74 @@ impl Manager {
                     ),
                     target: Target::Terminal(address.into()),
                     activity: status.into(),
+                    is_primary: false,
                 });
             }
         }
         Ok(rows)
     }
 
+    pub fn offline_rows(&self) -> Result<Vec<Row>> {
+        let agents = self.store.agents()?;
+        let mut rows = self.primary_placeholder(&agents, "status unavailable");
+        for agent in &agents {
+            let task = read_report(&self.report(field(agent, "token")?))
+                .ok()
+                .and_then(|report| report.session)
+                .and_then(|session| session.task_label());
+            rows.push(self.agent_row(
+                agent,
+                "status unavailable",
+                Activity::Other,
+                task.as_deref(),
+            )?);
+        }
+        Ok(rows)
+    }
+
+    fn primary_placeholder(&self, agents: &[Value], status: &str) -> Vec<Row> {
+        if agents.iter().any(|agent| agent["primary_agent"] == 1) {
+            return Vec::new();
+        }
+        vec![Row {
+            project: self.store.project.clone(),
+            key: "primary".into(),
+            title: format!("primary — {status}"),
+            target: Target::Primary,
+            activity: Activity::Other,
+            is_primary: false,
+        }]
+    }
+
+    fn agent_row(
+        &self,
+        agent: &Value,
+        status: &str,
+        activity: Activity,
+        task: Option<&str>,
+    ) -> Result<Row> {
+        let id = field(agent, "id")?;
+        let is_primary = agent["primary_agent"] == 1;
+        let harness = Harness::from_field(&agent["harness"]);
+        let label = agent["display_name"].as_str().or(task);
+        let name = match (is_primary, label) {
+            (true, Some(label)) => format!("primary: {label}"),
+            (true, None) => "primary".into(),
+            (false, Some(label)) => label.into(),
+            (false, None) => format!("{} {}", harness.name(), &id[..6]),
+        };
+        Ok(Row {
+            project: self.store.project.clone(),
+            key: id.into(),
+            title: format!("{name} — {status}"),
+            target: Target::Agent(id.into()),
+            activity,
+            is_primary,
+        })
+    }
+
     fn append_children(
+        &self,
         rows: &mut Vec<Row>,
         children: &mut std::collections::HashMap<String, Vec<Value>>,
         parent: &str,
@@ -178,12 +244,14 @@ impl Manager {
                 "exited"
             };
             rows.push(Row {
+                project: self.store.project.clone(),
                 key: address.into(),
                 title: format!("{}└─ {name} — {status}", "  ".repeat(depth - 1)),
                 target: Target::Terminal(address.into()),
                 activity: status.into(),
+                is_primary: false,
             });
-            Self::append_children(rows, children, address, depth + 1)?;
+            self.append_children(rows, children, address, depth + 1)?;
         }
         Ok(())
     }

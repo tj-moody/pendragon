@@ -1,3 +1,4 @@
+use crate::pi::Harness;
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{
@@ -41,7 +42,31 @@ pub struct Store {
     pub state: PathBuf,
     pub project: String,
 }
+
+pub struct Workspace {
+    pub id: String,
+    pub root: PathBuf,
+}
+
 impl Store {
+    pub fn workspaces(&self) -> Result<Vec<Workspace>> {
+        self.sql("SELECT id,path FROM workspaces ORDER BY path")?
+            .iter()
+            .map(|row| {
+                Ok(Workspace {
+                    id: row["id"].as_str().context("Missing workspace ID")?.into(),
+                    root: PathBuf::from(row["path"].as_str().context("Missing workspace path")?),
+                })
+            })
+            .collect()
+    }
+
+    pub fn for_project(&self, project: String) -> Self {
+        Self {
+            state: self.state.clone(),
+            project,
+        }
+    }
     pub fn new(state: PathBuf, project: String) -> Result<Self> {
         let manager = Self {
             state: state.canonicalize()?,
@@ -51,7 +76,8 @@ impl Store {
             "
             CREATE TABLE IF NOT EXISTS agents (
                 id TEXT PRIMARY KEY, project TEXT NOT NULL, token TEXT NOT NULL,
-                session TEXT NOT NULL, native_id TEXT NOT NULL, primary_agent INTEGER NOT NULL
+                session TEXT NOT NULL, native_id TEXT NOT NULL, primary_agent INTEGER NOT NULL,
+                display_name TEXT
             );
             CREATE UNIQUE INDEX IF NOT EXISTS one_primary ON agents(project) WHERE primary_agent=1;
             CREATE TABLE IF NOT EXISTS pending (
@@ -61,21 +87,30 @@ impl Store {
             );
         ",
         )?;
-        if !manager.has_pending_role()?
-            && let Err(error) = manager
-                .sql("ALTER TABLE pending ADD COLUMN make_primary INTEGER NOT NULL DEFAULT 1")
-            && !manager.has_pending_role()?
-        {
-            return Err(error);
-        }
+        manager.ensure_column("pending", "make_primary", "INTEGER NOT NULL DEFAULT 1")?;
+        manager.ensure_column("agents", "display_name", "TEXT")?;
+        manager.ensure_column("agents", "harness", "TEXT NOT NULL DEFAULT 'pi'")?;
+        manager.ensure_column("pending", "harness", "TEXT NOT NULL DEFAULT 'pi'")?;
         Ok(manager)
     }
 
-    fn has_pending_role(&self) -> Result<bool> {
+    fn ensure_column(&self, table: &str, column: &str, definition: &str) -> Result<()> {
+        if !self.has_column(table, column)?
+            && let Err(error) = self.sql(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+            ))
+            && !self.has_column(table, column)?
+        {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn has_column(&self, table: &str, column: &str) -> Result<bool> {
         Ok(self
-            .sql("PRAGMA table_info(pending)")?
+            .sql(&format!("PRAGMA table_info({table})"))?
             .iter()
-            .any(|column| column["name"] == "make_primary"))
+            .any(|entry| entry["name"] == column))
     }
 
     fn sql(&self, sql: &str) -> Result<Vec<Value>> {
@@ -114,15 +149,23 @@ impl Store {
         Ok(lock)
     }
 
-    pub fn reserve(&self, id: &str, token: &str, make_primary: bool, resume: bool) -> Result<()> {
+    pub fn reserve(
+        &self,
+        id: &str,
+        token: &str,
+        make_primary: bool,
+        resume: bool,
+        harness: Harness,
+    ) -> Result<()> {
         let project = quote(&self.project);
         self.sql(&format!(
-            "INSERT INTO pending (project,id,token,resume,started,make_primary)
-             VALUES ({project},{},{},{},unixepoch(),{});",
+            "INSERT INTO pending (project,id,token,resume,started,make_primary,harness)
+             VALUES ({project},{},{},{},unixepoch(),{},{});",
             quote(id),
             quote(token),
             usize::from(resume),
-            usize::from(make_primary)
+            usize::from(make_primary),
+            quote(harness.slug())
         ))?;
 
         Ok(())
@@ -166,8 +209,8 @@ impl Store {
                  WHERE project={project} AND primary_agent=1
                    AND EXISTS (SELECT 1 FROM pending
                                WHERE project={project} AND token={token} AND make_primary=1);
-                 INSERT INTO agents
-                 SELECT id, project, token, {}, {}, make_primary FROM pending
+                 INSERT INTO agents (id, project, token, session, native_id, primary_agent, harness)
+                 SELECT id, project, token, {}, {}, make_primary, harness FROM pending
                  WHERE id={} AND project={project} AND token={token};",
                 quote(session),
                 quote(native_id),
@@ -188,6 +231,16 @@ impl Store {
         self.sql(&format!(
             "SELECT *, unixepoch()-started AS age FROM pending WHERE project={project}"
         ))
+    }
+    pub fn rename(&self, id: &str, name: &str) -> Result<()> {
+        let rows = self.sql(&format!(
+            "UPDATE agents SET display_name=NULLIF({}, '') WHERE project={} AND id={} RETURNING id;",
+            quote(name.trim()),
+            quote(&self.project),
+            quote(id)
+        ))?;
+        ensure!(!rows.is_empty(), "Agent no longer exists");
+        Ok(())
     }
     pub fn launch_token(&self) -> Result<String> {
         let rows = self.sql("SELECT lower(hex(randomblob(16))) AS token;")?;

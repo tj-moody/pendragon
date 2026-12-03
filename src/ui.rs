@@ -1,15 +1,23 @@
 use crate::{
     manager::{Activity, Request, Row, Target},
-    worker::Update,
+    pi::Harness,
+    worker::{ScopedRequest, Update},
 };
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::{
     DefaultTerminal, Frame,
     layout::{Constraint, Layout},
+    text::Line,
     widgets::{Block, List, ListState, Paragraph},
 };
-use std::{path::Path, process::Command, sync::mpsc, time::Duration};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::mpsc,
+    time::Duration,
+};
 struct Screen(DefaultTerminal);
 
 impl Screen {
@@ -33,16 +41,36 @@ fn clean(s: &str) -> String {
 }
 
 struct View {
+    project: String,
+    expanded: Option<HashSet<String>>,
     rows: Vec<Row>,
     visible: Vec<usize>,
     filter: String,
     filter_edit: Option<FilterEdit>,
+    draft: Option<Draft>,
     selected: usize,
     message: String,
     connection: String,
     pending: bool,
-    confirm: bool,
+    confirm: Option<(String, Confirmation)>,
+    choose_harness: Option<(String, bool)>,
     list_state: ListState,
+}
+
+enum Confirmation {
+    FreshPrimary(Harness),
+    Stop(String),
+    Delete(String),
+}
+
+impl Confirmation {
+    fn prompt(&self) -> &'static str {
+        match self {
+            Self::FreshPrimary(_) => "Start a fresh primary? The previous agent stays in the list.",
+            Self::Stop(_) => "Stop this agent’s terminal? You can resume its session later.",
+            Self::Delete(_) => "Permanently delete this conversation and remove the agent?",
+        }
+    }
 }
 
 struct FilterEdit {
@@ -50,23 +78,40 @@ struct FilterEdit {
     selected_key: Option<String>,
 }
 
+struct Draft {
+    project: String,
+    kind: DraftKind,
+    text: String,
+}
+
+enum DraftKind {
+    Send(Target),
+    Rename(String),
+}
+
 impl View {
-    fn new() -> Self {
+    fn new(project: String) -> Self {
         Self {
+            project: project.clone(),
+            expanded: None,
             rows: vec![Row {
+                project,
                 key: "primary".into(),
                 title: "primary — loading".into(),
                 target: Target::Primary,
                 activity: Activity::Other,
+                is_primary: false,
             }],
             visible: vec![0],
             filter: String::new(),
             filter_edit: None,
+            draft: None,
             selected: 0,
             message: String::new(),
-            connection: "Connecting to Core…".into(),
+            connection: "Loading agent status…".into(),
             pending: false,
-            confirm: false,
+            confirm: None,
+            choose_harness: None,
             list_state: ListState::default(),
         }
     }
@@ -85,11 +130,42 @@ impl View {
 
     fn refresh_visible(&mut self, selected_key: Option<&str>) {
         let query = self.filter.to_lowercase();
+        let heading_matches: HashSet<_> = self
+            .rows
+            .iter()
+            .filter(|row| {
+                matches!(row.target, Target::Project { .. })
+                    && row.title.to_lowercase().contains(&query)
+            })
+            .map(|row| row.project.as_str())
+            .collect();
+        let matching_projects: HashSet<_> = if query.is_empty() {
+            HashSet::new()
+        } else {
+            self.rows
+                .iter()
+                .filter(|row| row.title.to_lowercase().contains(&query))
+                .map(|row| row.project.as_str())
+                .collect()
+        };
         self.visible = self
             .rows
             .iter()
             .enumerate()
-            .filter(|(_, row)| query.is_empty() || row.title.to_lowercase().contains(&query))
+            .filter(|(_, row)| {
+                if let Some(expanded) = &self.expanded {
+                    if query.is_empty() {
+                        return matches!(row.target, Target::Project { .. })
+                            || expanded.contains(&row.project);
+                    }
+                    if matches!(row.target, Target::Project { .. }) {
+                        return matching_projects.contains(row.project.as_str());
+                    }
+                }
+                query.is_empty()
+                    || heading_matches.contains(row.project.as_str())
+                    || row.title.to_lowercase().contains(&query)
+            })
             .map(|(index, _)| index)
             .collect();
         self.selected = self.selected.min(self.visible.len().saturating_sub(1));
@@ -126,6 +202,10 @@ impl View {
     }
 
     fn jump_blocked(&mut self) {
+        if self.expanded.is_some() {
+            self.jump_blocked_in_tree();
+            return;
+        }
         for index in (self.selected + 1..self.visible.len()).chain(0..=self.selected) {
             if self
                 .visible
@@ -140,20 +220,172 @@ impl View {
         self.message = "No blocked agents in this view.".into();
     }
 
-    fn update(&mut self, update: Update) -> Option<String> {
-        match update {
-            Update::Rows(Ok(next)) => {
-                let selected = self.selected_row().map(|row| row.key.clone());
-                self.rows = next;
-                self.refresh_visible(selected.as_deref());
-                self.connection.clear();
+    fn jump_blocked_in_tree(&mut self) {
+        let start = self.visible.get(self.selected).map_or(0, |index| index + 1);
+        let Some(row) = self.rows[start..]
+            .iter()
+            .chain(&self.rows[..start])
+            .find(|row| row.activity == Activity::Blocked)
+        else {
+            self.message = "No blocked agents in the project tree.".into();
+            return;
+        };
+        let key = row.key.clone();
+        let project = row.project.clone();
+        self.reveal_row(&project, &key);
+        self.message.clear();
+    }
+
+    fn reveal_row(&mut self, project: &str, key: &str) {
+        if !self.rows.iter().any(|row| row.key == key) {
+            return;
+        }
+        if let Some(expanded) = &mut self.expanded {
+            expanded.insert(project.to_owned());
+        }
+        self.refresh_visible(Some(key));
+        if self.selected_row().is_none_or(|row| row.key != key) {
+            self.filter.clear();
+            self.refresh_visible(Some(key));
+        }
+    }
+
+    fn action_project(&self) -> Option<String> {
+        self.selected_row()
+            .map(|row| row.project.clone())
+            .or_else(|| self.expanded.is_none().then(|| self.project.clone()))
+    }
+
+    fn expand_selected(&mut self, open: bool) {
+        let Some(project) = self.action_project() else {
+            return;
+        };
+        let selected = self.selected_row().map(|row| row.key.clone());
+        let Some(expanded) = &mut self.expanded else {
+            return;
+        };
+        if open {
+            expanded.insert(project);
+            self.refresh_visible(selected.as_deref());
+        } else {
+            expanded.remove(&project);
+            self.refresh_visible(Some(&heading_key(&project)));
+        }
+    }
+
+    fn compose(&mut self) {
+        match self.selected_row() {
+            Some(row) if row.activity == Activity::Blocked => {
+                self.message = "Agent is blocked. Attach to answer its prompt.".into();
             }
-            Update::Rows(Err(error)) => self.connection = error.to_string(),
-            Update::Open(result) => {
+            Some(row) if !matches!(row.target, Target::Primary | Target::Project { .. }) => {
+                self.draft = Some(Draft {
+                    project: row.project.clone(),
+                    kind: DraftKind::Send(row.target.clone()),
+                    text: String::new(),
+                });
+                self.message.clear();
+            }
+            _ => self.message = "Select a running agent to send a message.".into(),
+        }
+    }
+
+    fn rename(&mut self) {
+        if let Some(Row {
+            target: Target::Agent(id),
+            project,
+            ..
+        }) = self.selected_row()
+        {
+            self.draft = Some(Draft {
+                project: project.clone(),
+                kind: DraftKind::Rename(id.clone()),
+                text: String::new(),
+            });
+            self.message.clear();
+        } else {
+            self.message = "Select a managed agent to rename.".into();
+        }
+    }
+
+    fn compose_key(&mut self, code: KeyCode, modifiers: KeyModifiers) -> Option<ScopedRequest> {
+        let draft = self.draft.as_mut()?;
+        match code {
+            KeyCode::Esc => self.draft = None,
+            KeyCode::Enter
+                if matches!(draft.kind, DraftKind::Rename(_)) || !draft.text.trim().is_empty() =>
+            {
+                let Draft {
+                    project,
+                    kind,
+                    text,
+                } = self.draft.take()?;
+                self.pending = true;
+                return Some(ScopedRequest {
+                    project,
+                    action: match kind {
+                        DraftKind::Send(target) => Request::Send {
+                            target,
+                            message: text,
+                        },
+                        DraftKind::Rename(id) => Request::Rename { id, name: text },
+                    },
+                });
+            }
+            KeyCode::Backspace => {
+                draft.text.pop();
+            }
+            KeyCode::Char(c)
+                if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                draft.text.push(c);
+            }
+            _ => (),
+        }
+        None
+    }
+
+    fn replace_rows(&mut self, next: Vec<Row>) {
+        let selected = self.selected_row().map(|row| row.key.clone());
+        self.rows = next;
+        self.refresh_visible(selected.as_deref());
+    }
+
+    fn update_action(&mut self, update: Update) -> Option<String> {
+        match update {
+            Update::Rows(_) => unreachable!("snapshots are handled by WorkspaceViews"),
+            Update::Sent(result) => {
+                self.pending = false;
+                self.message = match result {
+                    Ok(()) => "Message sent.".into(),
+                    Err(error) => error.to_string(),
+                };
+            }
+            Update::Open {
+                project,
+                reveal,
+                result,
+            } => {
                 self.pending = false;
                 match result {
                     Ok(opened) => {
-                        self.select_key(&opened.key);
+                        let key = if let Some(expanded) = &mut self.expanded {
+                            let key = overview_key(&project, &opened.key);
+                            if self.filter.is_empty()
+                                && self.rows.iter().any(|row| row.key == key)
+                                && expanded.insert(project.clone())
+                            {
+                                self.refresh_visible(Some(&key));
+                            }
+                            key
+                        } else {
+                            opened.key
+                        };
+                        if reveal {
+                            self.reveal_row(&project, &key);
+                        } else {
+                            self.select_key(&key);
+                        }
                         if let Some(address) = opened.terminal {
                             return Some(address);
                         }
@@ -210,47 +442,100 @@ impl View {
             if self.visible.is_empty() {
                 frame.render_widget(Paragraph::new("No matching agents").block(block), body);
             } else {
-                let list = List::new(self.visible.iter().map(|&i| clean(&self.rows[i].title)))
+                let list = List::new(self.visible.iter().map(|&i| {
+                    let row = &self.rows[i];
+                    if let (Target::Project { .. }, Some(expanded)) = (&row.target, &self.expanded) {
+                        let is_open = expanded.contains(&row.project) || !self.filter.is_empty()
+                            && self.visible.iter().any(|&j| self.rows[j].project == row.project && j != i);
+                        format!("{} {}", if is_open { "▾" } else { "▸" }, clean(&row.title))
+                    } else {
+                        clean(&row.title)
+                    }
+                }))
                     .block(block)
                     .highlight_symbol("❯ ");
                 frame.render_stateful_widget(list, body, &mut self.list_state);
             }
             let filter_prompt = format!("/{}▏", self.filter);
-            let status_text = if self.filter_edit.is_some() {
+            let compose_prompt = self.draft.as_ref().map(|draft| {
+                let label = match draft.kind {
+                    DraftKind::Send(_) => "Send",
+                    DraftKind::Rename(_) => "Name",
+                };
+                format!("{label} > {}▏", draft.text)
+            });
+            let status_text = if let Some(prompt) = &compose_prompt {
+                prompt
+            } else if self.filter_edit.is_some() {
                 &filter_prompt
-            } else if self.confirm {
-                "Start a fresh primary? The previous agent stays in the list."
+            } else if self.choose_harness.is_some() {
+                "Choose agent harness"
+            } else if let Some((_, confirm)) = &self.confirm {
+                confirm.prompt()
             } else if self.pending {
-                "Opening Pi session…"
+                "Updating agent…"
             } else if !self.message.is_empty() {
                 &self.message
             } else {
                 &self.connection
             };
-            frame.render_widget(Paragraph::new(clean(status_text)), status);
-            let keys = if self.filter_edit.is_some() {
-                "enter apply   esc cancel"
-            } else if self.confirm {
-                "enter/y confirm   esc cancel"
+            let status_line = Line::from(clean(status_text));
+            let offset = if self.draft.is_some() {
+                status_line.width().saturating_sub(usize::from(status.width))
             } else {
-                "j/k move  enter attach  / filter  b blocked  n new  N new primary  P promote  q quit"
+                0
+            };
+            frame.render_widget(
+                Paragraph::new(status_line).scroll((0, u16::try_from(offset).unwrap_or(u16::MAX))),
+                status,
+            );
+            let keys = if let Some(draft) = &self.draft {
+                match draft.kind {
+                    DraftKind::Send(_) => "enter send   esc cancel",
+                    DraftKind::Rename(_) => "enter save (blank resets name)   esc cancel",
+                }
+            } else if self.filter_edit.is_some() {
+                "enter apply   esc cancel"
+            } else if self.choose_harness.is_some() {
+                "enter/p Pi   c Codex   esc cancel"
+            } else if self.confirm.is_some() {
+                "enter/y confirm   esc cancel"
+            } else if self.expanded.is_some() {
+                "enter focus/attach  e primary  h/l fold  esc back  / filter  b blocked  n/N new"
+            } else {
+                "p projects  / filter  b blocked  enter attach  e primary  s send  n/N new  P promote  R rename  x stop  d delete"
             };
             frame.render_widget(Paragraph::new(keys), footer);
         })?;
         Ok(())
     }
 }
-pub fn run(root: &Path, request: mpsc::Sender<Request>, rx: mpsc::Receiver<Update>) -> Result<()> {
+mod workspaces;
+use workspaces::{WorkspaceViews, heading_key, overview_key};
+
+pub fn run(
+    project: String,
+    root: PathBuf,
+    request: mpsc::Sender<ScopedRequest>,
+    rx: mpsc::Receiver<Update>,
+) -> Result<()> {
     let mut screen = Screen::enter()?;
-    let mut view = View::new();
+    let mut views = WorkspaceViews::new(project, root);
     let mut dirty = true;
     loop {
         while let Ok(update) = rx.try_recv() {
-            if let Some(address) = view.update(update) {
+            let address = match update {
+                Update::Rows(snapshot) => {
+                    views.snapshot(snapshot);
+                    None
+                }
+                update => views.active_mut().update_action(update),
+            };
+            if let Some(address) = address {
                 drop(screen);
                 let result = Command::new("hc").args(["attach", &address]).status();
                 screen = Screen::enter()?;
-                view.message = match result {
+                views.active_mut().message = match result {
                     Ok(status) if status.success() => String::new(),
                     Ok(status) => format!("hc attach exited with {status}"),
                     Err(error) => format!("Cannot attach: {error}"),
@@ -259,7 +544,8 @@ pub fn run(root: &Path, request: mpsc::Sender<Request>, rx: mpsc::Receiver<Updat
             dirty = true;
         }
         if dirty {
-            view.draw(root, &mut screen)?;
+            let root = views.title().to_owned();
+            views.active_mut().draw(&root, &mut screen)?;
             dirty = false;
         }
         if !event::poll(Duration::from_millis(200))? {
@@ -273,17 +559,52 @@ pub fn run(root: &Path, request: mpsc::Sender<Request>, rx: mpsc::Receiver<Updat
             Event::Key(key) if key.kind != KeyEventKind::Release => key,
             _ => continue,
         };
-        if view.filter_edit.is_some() {
+        let view = views.active_mut();
+        if view.draft.is_some() {
+            if let Some(action) = view.compose_key(key.code, key.modifiers) {
+                request.send(action)?;
+            }
+        } else if view.filter_edit.is_some() {
             view.filter_key(key.code, key.modifiers);
-        } else if view.confirm {
-            match key.code {
-                KeyCode::Enter | KeyCode::Char('y') => {
-                    request.send(Request::FreshPrimary)?;
-                    view.confirm = false;
+        } else if view.choose_harness.is_some() {
+            let harness = match key.code {
+                KeyCode::Enter | KeyCode::Char('p') => Some(Harness::Pi),
+                KeyCode::Char('c') => Some(Harness::Codex),
+                KeyCode::Esc => None,
+                _ => continue,
+            };
+            if let (Some((project, primary)), Some(harness)) = (view.choose_harness.take(), harness)
+            {
+                if primary {
+                    view.confirm = Some((project, Confirmation::FreshPrimary(harness)));
+                } else {
+                    request.send(ScopedRequest {
+                        project,
+                        action: Request::NewAgent(harness),
+                    })?;
                     view.pending = true;
                     view.message.clear();
                 }
-                KeyCode::Esc | KeyCode::Char('n' | 'q') => view.confirm = false,
+            }
+        } else if view.confirm.is_some() {
+            match key.code {
+                KeyCode::Enter | KeyCode::Char('y') => {
+                    if let Some((project, confirm)) = view.confirm.take() {
+                        request.send(ScopedRequest {
+                            project,
+                            action: match confirm {
+                                Confirmation::FreshPrimary(harness) => {
+                                    Request::FreshPrimary(harness)
+                                }
+                                Confirmation::Stop(id) => Request::Stop(id),
+                                Confirmation::Delete(id) => Request::Delete(id),
+                            },
+                        })?;
+                    }
+                    view.pending = true;
+                    view.message.clear();
+                }
+                KeyCode::Esc | KeyCode::Char('n' | 'q') => view.confirm = None,
                 _ => continue,
             }
         } else {
@@ -305,31 +626,83 @@ pub fn run(root: &Path, request: mpsc::Sender<Request>, rx: mpsc::Receiver<Updat
                     view.filter.clear();
                     view.refresh_visible(selected.as_deref());
                 }
+                KeyCode::Char('p') if !view.pending => views.toggle_overview(),
+                KeyCode::Esc if !view.pending && view.expanded.is_some() => views.close_overview(),
+                KeyCode::Char('h') if view.expanded.is_some() => view.expand_selected(false),
+                KeyCode::Char('l') if view.expanded.is_some() => view.expand_selected(true),
                 KeyCode::Char('b') => view.jump_blocked(),
-                KeyCode::Char('N') if !view.pending => view.confirm = true,
-                KeyCode::Char('n') if !view.pending => {
-                    request.send(Request::NewAgent)?;
-                    view.pending = true;
-                    view.message.clear();
+                KeyCode::Char('s') if !view.pending => view.compose(),
+                KeyCode::Char('R') if !view.pending => view.rename(),
+                KeyCode::Char('n' | 'N') if !view.pending => {
+                    if let Some(project) = view.action_project() {
+                        view.choose_harness = Some((project, key.code == KeyCode::Char('N')));
+                    }
                 }
+                KeyCode::Char('x') if !view.pending => match view.selected_row() {
+                    Some(Row {
+                        target: Target::Agent(id),
+                        project,
+                        ..
+                    }) => view.confirm = Some((project.clone(), Confirmation::Stop(id.clone()))),
+                    _ => view.message = "Select a managed agent to stop.".into(),
+                },
+                KeyCode::Char('d') if !view.pending => match view.selected_row() {
+                    Some(row) if row.is_primary => {
+                        view.message = "Promote another agent before deleting the primary.".into()
+                    }
+                    Some(Row {
+                        target: Target::Agent(id),
+                        project,
+                        ..
+                    }) => view.confirm = Some((project.clone(), Confirmation::Delete(id.clone()))),
+                    _ => view.message = "Select a managed agent to delete.".into(),
+                },
                 KeyCode::Char('P') if !view.pending => {
                     if let Some(Row {
                         target: Target::Agent(id),
+                        project,
                         ..
                     }) = view.selected_row()
                     {
-                        request.send(Request::Promote(id.clone()))?;
+                        request.send(ScopedRequest {
+                            project: project.clone(),
+                            action: Request::Promote(id.clone()),
+                        })?;
                         view.pending = true;
                         view.message.clear();
                     } else {
                         view.message = "Select a managed agent to make primary.".into();
                     }
                 }
-                KeyCode::Enter if !view.pending => {
-                    if let Some(row) = view.selected_row() {
-                        request.send(Request::Open(row.target.clone()))?;
+                KeyCode::Char('e') if !view.pending => {
+                    if let Some(project) = view.action_project() {
+                        request.send(ScopedRequest {
+                            project,
+                            action: Request::OpenPrimary,
+                        })?;
                         view.pending = true;
                         view.message.clear();
+                    } else {
+                        view.message = "Select a project to open its primary.".into();
+                    }
+                }
+                KeyCode::Enter if !view.pending => {
+                    if let Some(row) = view.selected_row() {
+                        if let Target::Project { available } = row.target {
+                            if available {
+                                let project = row.project.clone();
+                                views.focus(project);
+                            } else {
+                                view.message = "Project path is unavailable.".into();
+                            }
+                        } else {
+                            request.send(ScopedRequest {
+                                project: row.project.clone(),
+                                action: Request::Open(row.target.clone()),
+                            })?;
+                            view.pending = true;
+                            view.message.clear();
+                        }
                     }
                 }
                 _ => continue,
@@ -346,30 +719,32 @@ mod tests {
 
     fn row(key: &str, title: &str, activity: Activity) -> Row {
         Row {
+            project: "workspace".into(),
             key: key.into(),
             title: title.into(),
             target: Target::Terminal(key.into()),
             activity,
+            is_primary: false,
         }
     }
 
     #[test]
     fn filter_preserves_selection_on_refresh_and_restores_it_on_cancel() {
-        let mut view = View::new();
-        view.update(Update::Rows(Ok(vec![
+        let mut view = View::new("workspace".into());
+        view.replace_rows(vec![
             row("t1", "primary", Activity::Working),
             row("t2", "Reviewer", Activity::Blocked),
-        ])));
+        ]);
         view.select_key("t2");
         view.filter_edit = Some(FilterEdit {
             previous: String::new(),
             selected_key: Some("t2".into()),
         });
         view.filter_key(KeyCode::Char('R'), KeyModifiers::SHIFT);
-        view.update(Update::Rows(Ok(vec![
+        view.replace_rows(vec![
             row("t2", "Reviewer", Activity::Blocked),
             row("t3", "Writer", Activity::Working),
-        ])));
+        ]);
         assert_eq!(view.selected_row().unwrap().key, "t2");
         view.filter_key(KeyCode::Char('z'), KeyModifiers::NONE);
         assert!(view.selected_row().is_none());
@@ -380,13 +755,13 @@ mod tests {
 
     #[test]
     fn blocked_jump_wraps_within_committed_filter() {
-        let mut view = View::new();
-        view.update(Update::Rows(Ok(vec![
+        let mut view = View::new("workspace".into());
+        view.replace_rows(vec![
             row("t1", "primary", Activity::Blocked),
             row("t2", "Pi review", Activity::Blocked),
             row("t3", "Pi implementation", Activity::Working),
             row("t4", "Pi tests", Activity::Blocked),
-        ])));
+        ]);
         view.filter_edit = Some(FilterEdit {
             previous: String::new(),
             selected_key: None,
