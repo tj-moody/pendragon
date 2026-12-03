@@ -1,14 +1,30 @@
 //! Codex lifecycle hooks run in the harness and report into the owning Core terminal.
 use crate::harness::{
-    Harness, run_delete_command, session_entries, task_text, valid_uuid, write_hook_report,
+    Harness, install_skill_set, run_delete_command, session_entries, task_text, valid_uuid,
+    write_hook_report,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{
     env, fs,
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
+
+#[cfg_attr(test, allow(dead_code))]
+pub fn install_skills() -> Result<()> {
+    let Some(home) = codex_home() else {
+        return Ok(());
+    };
+    install_skill_set(&home.join("skills"), Harness::Codex)
+}
+
+fn codex_home() -> Option<PathBuf> {
+    if let Some(dir) = env::var_os("CODEX_HOME").filter(|dir| !dir.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex"))
+}
 
 pub fn hook() -> Result<()> {
     if env::var_os("PENDRAGON_CODEX_REPORT").is_none() {
@@ -95,3 +111,37 @@ pub const LAUNCH: &str = r#"
     unset CODEX_THREAD_ID
     exec codex "$@"
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installs_codex_skills_with_escalation_hints_and_is_idempotent() -> Result<()> {
+        let out = std::process::Command::new("mktemp").arg("-d").output()?;
+        ensure!(out.status.success());
+        let dir = Path::new(std::str::from_utf8(&out.stdout)?.trim()).to_path_buf();
+        let skills_dir = dir.join("skills");
+        install_skill_set(&skills_dir, Harness::Codex)?;
+        install_skill_set(&skills_dir, Harness::Codex)?;
+
+        let delegate_text = fs::read_to_string(skills_dir.join("pendragon-delegate/SKILL.md"))?;
+        assert!(delegate_text.contains("name: pendragon-delegate"));
+        assert!(delegate_text.contains("$PENDRAGON_DELEGATE"));
+        assert!(delegate_text.contains("sandbox_permissions: \"require_escalated\""));
+        assert!(!delegate_text.contains("BypassSandbox"));
+        assert!(!delegate_text.contains("invoke_subagent"));
+        assert!(!delegate_text.contains("{{"));
+
+        let delete_text =
+            fs::read_to_string(skills_dir.join("pendragon-delete-subagent/SKILL.md"))?;
+        assert!(delete_text.contains("name: pendragon-delete-subagent"));
+        assert!(delete_text.contains("--delete-subagent"));
+        assert!(delete_text.contains("sandbox_permissions: \"require_escalated\""));
+        assert!(!delete_text.contains("BypassSandbox"));
+        assert!(!delete_text.contains("{{"));
+
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+}

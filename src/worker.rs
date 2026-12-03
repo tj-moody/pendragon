@@ -97,8 +97,8 @@ fn dispatch(store: &Store, request: ScopedRequest) -> Update {
 }
 
 pub fn start(store: Store) -> (mpsc::Sender<ScopedRequest>, mpsc::Receiver<Update>) {
-    let (tx, rx) = mpsc::sync_channel(2);
-    let (request, actions) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(4);
+    let (request, actions) = mpsc::channel::<ScopedRequest>();
     thread::spawn(move || {
         loop {
             // While attached, the manager doesn't consume snapshots.
@@ -109,8 +109,17 @@ pub fn start(store: Store) -> (mpsc::Sender<ScopedRequest>, mpsc::Receiver<Updat
             }
             match actions.recv_timeout(Duration::from_secs(2)) {
                 Ok(action) => {
+                    if matches!(action.action, Request::Refresh) {
+                        continue;
+                    }
                     let result = dispatch(&store, action);
-                    if tx.send(Update::Rows(snapshot(&store))).is_err() || tx.send(result).is_err()
+                    if tx.send(result).is_err() {
+                        break;
+                    }
+                    // Refresh in the background after delivering the action result so
+                    // attaching doesn't stall on a full multi-workspace snapshot.
+                    if let Err(mpsc::TrySendError::Disconnected(_)) =
+                        tx.try_send(Update::Rows(snapshot(&store)))
                     {
                         break;
                     }

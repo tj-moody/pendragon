@@ -6,6 +6,7 @@ mod harness;
 mod manager;
 mod pi;
 mod project;
+mod pty;
 mod store;
 mod ui;
 mod worker;
@@ -39,6 +40,7 @@ fn main() -> Result<()> {
     let (state, id) = store::register(&root)?;
     let store = store::Store::new(state, id.clone())?;
     pi::install_extension(&store.state)?;
+    codex::install_skills()?;
     agy::install_customizations()?;
     let (requests, updates) = worker::start(store);
     ui::run(id, root, requests, updates)

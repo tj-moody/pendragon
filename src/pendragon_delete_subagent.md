@@ -15,12 +15,12 @@ If `HC_TERMINAL_ID` or `PENDRAGON_DELEGATE` is not set, this skill does not appl
 
 ## Delete a child subagent
 
-Run the command outside the terminal sandbox (`BypassSandbox: true`) because it communicates over the Herdr Core Unix socket:
+Run the command outside the terminal sandbox (`{{UNSANDBOXED_PARAM}}`) because it communicates over the Herdr Core Unix socket:
 
 ```sh
 "$PENDRAGON_DELEGATE" --delete-subagent <address-or-name>
 ```
 
 - `<address-or-name>`: Core terminal address (for example `t42`) or terminal name returned when the subagent was spawned.
-- If you do not remember the child's address or name, run `hc ls --all` with `BypassSandbox: true` first to inspect child terminals whose `parent` matches this terminal.
+- If you do not remember the child's address or name, run `hc ls --all` with `{{UNSANDBOXED_PARAM}}` first to inspect child terminals whose `parent` matches this terminal.
 - Deletion kills the terminal if it is still live and removes it from Herdr Core. Only child terminals belonging to this agent can be deleted.

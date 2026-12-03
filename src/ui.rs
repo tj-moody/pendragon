@@ -1,10 +1,19 @@
 use crate::{
     harness::Harness,
     manager::{Activity, Request, Row, Target},
+    pty,
     worker::{ScopedRequest, Update},
 };
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::{
+    cursor,
+    event::{
+        self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, Event, KeyCode,
+        KeyEventKind, KeyModifiers,
+    },
+    execute,
+    terminal::{Clear, ClearType, EnterAlternateScreen, enable_raw_mode},
+};
 use ratatui::{
     DefaultTerminal, Frame,
     layout::{Constraint, Layout},
@@ -13,10 +22,11 @@ use ratatui::{
 };
 use std::{
     collections::HashSet,
+    io,
     path::{Path, PathBuf},
-    process::Command,
+    process::ExitStatus,
     sync::mpsc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 struct Screen(DefaultTerminal);
 
@@ -29,6 +39,35 @@ impl Screen {
                 Err(error.into())
             }
         }
+    }
+
+    /// Keep raw mode and the alternate screen active while an attached child
+    /// runs in its own PTY so keystrokes pass through and detached output stays
+    /// off the outer shell scrollback.
+    fn suspend(&mut self) -> Result<()> {
+        execute!(
+            io::stdout(),
+            cursor::Show,
+            Clear(ClearType::All),
+            cursor::MoveTo(0, 0)
+        )?;
+        Ok(())
+    }
+
+    fn resume(&mut self) -> Result<()> {
+        enable_raw_mode()?;
+        execute!(
+            io::stdout(),
+            EnterAlternateScreen,
+            DisableMouseCapture,
+            DisableBracketedPaste,
+            DisableFocusChange,
+            cursor::Hide,
+            Clear(ClearType::All),
+            cursor::MoveTo(0, 0)
+        )?;
+        self.0.clear()?;
+        Ok(())
     }
 }
 impl Drop for Screen {
@@ -99,6 +138,7 @@ impl View {
                 key: "primary".into(),
                 title: "primary — loading".into(),
                 target: Target::Primary,
+                terminal: None,
                 activity: Activity::Other,
                 is_primary: false,
             }],
@@ -538,6 +578,68 @@ impl View {
 mod workspaces;
 use workspaces::{WorkspaceViews, heading_key, overview_key};
 
+const OPTIMISTIC_FALLBACK_WINDOW: Duration = Duration::from_secs(2);
+
+fn attach_message(result: Result<ExitStatus>) -> String {
+    match result {
+        Ok(status) if status.success() => String::new(),
+        Ok(status) => format!("hc attach exited with {status}"),
+        Err(error) => format!("Cannot attach: {error}"),
+    }
+}
+
+fn should_fallback_attach(elapsed: Duration, result: &Result<ExitStatus>) -> bool {
+    elapsed < OPTIMISTIC_FALLBACK_WINDOW && !matches!(result, Ok(status) if status.success())
+}
+
+fn complete_attach(
+    views: &mut WorkspaceViews,
+    request: &mpsc::Sender<ScopedRequest>,
+    result: Result<ExitStatus>,
+) {
+    let view = views.active_mut();
+    view.message = attach_message(result);
+    let _ = request.send(ScopedRequest {
+        project: view.project.clone(),
+        action: Request::Refresh,
+    });
+}
+
+fn attach_terminal(
+    screen: &mut Screen,
+    views: &mut WorkspaceViews,
+    request: &mpsc::Sender<ScopedRequest>,
+    address: &str,
+) -> Result<()> {
+    screen.suspend()?;
+    let result = pty::attach(address);
+    screen.resume()?;
+    complete_attach(views, request, result);
+    Ok(())
+}
+
+fn attach_optimistic(
+    screen: &mut Screen,
+    views: &mut WorkspaceViews,
+    request: &mpsc::Sender<ScopedRequest>,
+    address: &str,
+    fallback: ScopedRequest,
+) -> Result<()> {
+    screen.suspend()?;
+    let started = Instant::now();
+    let result = pty::attach(address);
+    screen.resume()?;
+    if should_fallback_attach(started.elapsed(), &result) {
+        request.send(fallback)?;
+        let view = views.active_mut();
+        view.pending = true;
+        view.message.clear();
+    } else {
+        complete_attach(views, request, result);
+    }
+    Ok(())
+}
+
 pub fn run(
     project: String,
     root: PathBuf,
@@ -557,14 +659,7 @@ pub fn run(
                 update => views.active_mut().update_action(update),
             };
             if let Some(address) = address {
-                drop(screen);
-                let result = Command::new("hc").args(["attach", &address]).status();
-                screen = Screen::enter()?;
-                views.active_mut().message = match result {
-                    Ok(status) if status.success() => String::new(),
-                    Ok(status) => format!("hc attach exited with {status}"),
-                    Err(error) => format!("Cannot attach: {error}"),
-                };
+                attach_terminal(&mut screen, &mut views, &request, &address)?;
             }
             dirty = true;
         }
@@ -685,12 +780,36 @@ pub fn run(
                 }
                 KeyCode::Char('e') if !view.pending => {
                     if let Some(project) = view.action_project() {
-                        request.send(ScopedRequest {
-                            project,
-                            action: Request::OpenPrimary,
-                        })?;
-                        view.pending = true;
-                        view.message.clear();
+                        if let Some((key, address)) = view
+                            .rows
+                            .iter()
+                            .find(|row| row.project == project && row.is_primary)
+                            .and_then(|row| {
+                                row.terminal
+                                    .as_ref()
+                                    .map(|address| (row.key.clone(), address.clone()))
+                            })
+                        {
+                            view.reveal_row(&project, &key);
+                            view.message.clear();
+                            attach_optimistic(
+                                &mut screen,
+                                &mut views,
+                                &request,
+                                &address,
+                                ScopedRequest {
+                                    project,
+                                    action: Request::OpenPrimary,
+                                },
+                            )?;
+                        } else {
+                            request.send(ScopedRequest {
+                                project,
+                                action: Request::OpenPrimary,
+                            })?;
+                            view.pending = true;
+                            view.message.clear();
+                        }
                     } else {
                         view.message = "Select a project to open its primary.".into();
                     }
@@ -704,6 +823,20 @@ pub fn run(
                             } else {
                                 view.message = "Project path is unavailable.".into();
                             }
+                        } else if let Some(address) = row.terminal.clone() {
+                            let project = row.project.clone();
+                            let target = row.target.clone();
+                            view.message.clear();
+                            attach_optimistic(
+                                &mut screen,
+                                &mut views,
+                                &request,
+                                &address,
+                                ScopedRequest {
+                                    project,
+                                    action: Request::Open(target),
+                                },
+                            )?;
                         } else {
                             request.send(ScopedRequest {
                                 project: row.project.clone(),
@@ -732,6 +865,7 @@ mod tests {
             key: key.into(),
             title: title.into(),
             target: Target::Terminal(key.into()),
+            terminal: Some(key.into()),
             activity,
             is_primary: false,
         }
@@ -795,6 +929,7 @@ mod tests {
                 key: "primary-id".into(),
                 title: "primary — idle".into(),
                 target: Target::Agent("primary-id".into()),
+                terminal: Some("t1".into()),
                 activity: Activity::Other,
                 is_primary: true,
             },
@@ -803,6 +938,7 @@ mod tests {
                 key: "pending-id".into(),
                 title: "Codex — pending session · Enter to attach and send first prompt".into(),
                 target: Target::Agent("pending-id".into()),
+                terminal: Some("t3".into()),
                 activity: Activity::Other,
                 is_primary: false,
             },
@@ -840,5 +976,19 @@ mod tests {
         view.delete();
         assert!(view.confirm.is_none());
         assert_eq!(view.message, "Select a managed agent to delete.");
+    }
+
+    #[test]
+    fn optimistic_attach_falls_back_only_on_fast_failure() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let ok = Ok(ExitStatus::from_raw(0));
+        let failed = Ok(ExitStatus::from_raw(1 << 8));
+        let err = Err(anyhow::anyhow!("boom"));
+
+        assert!(!should_fallback_attach(Duration::from_millis(50), &ok));
+        assert!(should_fallback_attach(Duration::from_millis(50), &failed));
+        assert!(should_fallback_attach(Duration::from_millis(50), &err));
+        assert!(!should_fallback_attach(OPTIMISTIC_FALLBACK_WINDOW, &failed));
     }
 }

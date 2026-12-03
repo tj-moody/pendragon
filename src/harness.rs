@@ -337,3 +337,43 @@ impl Session {
         Ok(true)
     }
 }
+
+const DELEGATE_SKILL: &str = include_str!("pendragon_delegate.md");
+const DELETE_SUBAGENT_SKILL: &str = include_str!("pendragon_delete_subagent.md");
+
+pub fn install_skill_set(skills_dir: &Path, harness: Harness) -> Result<()> {
+    let (sandbox_param, unset_fallback) = match harness {
+        Harness::Agy => (
+            "BypassSandbox: true",
+            "—use built-in `invoke_subagent` instead",
+        ),
+        Harness::Codex => ("sandbox_permissions: \"require_escalated\"", ""),
+        Harness::Pi => return Ok(()),
+    };
+    for (dir_name, template) in [
+        ("pendragon-delegate", DELEGATE_SKILL),
+        ("pendragon-delete-subagent", DELETE_SUBAGENT_SKILL),
+    ] {
+        let rendered = template
+            .replace("{{UNSANDBOXED_PARAM}}", sandbox_param)
+            .replace("{{UNSET_FALLBACK}}", unset_fallback);
+        write_if_changed(
+            &skills_dir.join(dir_name).join("SKILL.md"),
+            rendered.as_bytes(),
+        )?;
+    }
+    Ok(())
+}
+
+fn write_if_changed(path: &Path, contents: &[u8]) -> Result<()> {
+    if fs::read(path).is_ok_and(|installed| installed == contents) {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let temporary = path.with_extension(format!("md.{}.tmp", std::process::id()));
+    fs::write(&temporary, contents)?;
+    fs::rename(temporary, path)?;
+    Ok(())
+}

@@ -13,6 +13,7 @@ pub struct Row {
     pub key: String,
     pub title: String,
     pub target: Target,
+    pub terminal: Option<String>,
     pub activity: Activity,
     pub is_primary: bool,
 }
@@ -53,6 +54,7 @@ pub enum Request {
     Delete(String),
     Rename { id: String, name: String },
     Send { target: Target, message: String },
+    Refresh,
 }
 
 #[derive(Clone, Copy)]
@@ -184,7 +186,8 @@ impl Manager {
             | Request::Send { .. }
             | Request::Rename { .. }
             | Request::Stop(_)
-            | Request::Delete(_) => unreachable!(),
+            | Request::Delete(_)
+            | Request::Refresh => unreachable!(),
         }
     }
 
@@ -348,8 +351,10 @@ impl Manager {
             self.store.forget(id)?;
             bail!("Agent session is missing. Removed the stale agent record.");
         }
-        self.store
-            .update_session(id, &session.path, &session.id, None)?;
+        if agent["session"] != session.path || agent["native_id"] != session.id {
+            self.store
+                .update_session(id, &session.path, &session.id, None)?;
+        }
         if let Some(terminal) = live {
             return Ok(Opened {
                 key: id.into(),
@@ -745,7 +750,7 @@ impl Manager {
                 && details["status"]["app"] == harness.slug()
             {
                 return Ok(Opened {
-                    key: existing.map_or(id, |_| address).into(),
+                    key: id.into(),
                     terminal: mode.attaches().then(|| address.into()),
                 });
             }
@@ -755,7 +760,7 @@ impl Manager {
             // The Core terminal can be used before the harness runs a session hook.
             // The snapshot reconciles the reservation when its report arrives.
             return Ok(Opened {
-                key: existing.map_or(id, |_| address).into(),
+                key: id.into(),
                 terminal: mode.attaches().then(|| address.into()),
             });
         }
@@ -1419,7 +1424,24 @@ mod tests {
                 // Stop and resume via `--resume <native_id>`.
                 manager.open(Request::Stop(id.clone()))?;
                 let resumed = manager.open(Request::Open(Target::Agent(id.clone())))?;
+                assert_eq!(resumed.key, id);
                 assert_eq!(resumed.terminal.as_deref(), Some("a1"));
+
+                // Even before the resumed session's hook updates its new launch report,
+                // rows() should show a single live row for the agent rather than a duplicate
+                // pending entry + exited entry.
+                let resumed_rows = manager.rows(&[])?;
+                let matching: Vec<_> = resumed_rows
+                    .iter()
+                    .filter(|r| r.target == Target::Agent(id.clone()))
+                    .collect();
+                assert_eq!(matching.len(), 1);
+                assert_eq!(matching[0].key, id);
+                assert_eq!(matching[0].terminal.as_deref(), Some("a1"));
+                assert!(matching[0].title.contains("Fix failing agy tests"));
+                assert!(matching[0].title.contains("idle"));
+                assert!(!matching[0].title.contains("exited · resume"));
+                assert!(!matching[0].title.contains("pending session"));
 
                 let deleted_hooks: Rc<RefCell<Vec<(Harness, String)>>> = Rc::default();
                 let deleted_for_mock = deleted_hooks.clone();

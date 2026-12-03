@@ -67,34 +67,36 @@ impl Manager {
         } = TerminalTree::load(&terminals, all, !agents.is_empty() || !pending.is_empty())?;
         let mut rows = self.primary_placeholder(&agents, "not started");
         let lock = self.store.lock().ok();
+        let mut resuming_live = HashMap::new();
         for attempt in pending {
             let harness = Harness::from_field(&attempt["harness"]);
             if harness.assigns_session_id_at_launch() {
                 continue;
             }
             let token = field(&attempt, "token")?;
+            let id = field(&attempt, "id")?;
             let name = terminal_name(token);
+            let is_resume = attempt["resume"] == 1 && agents.iter().any(|agent| agent["id"] == id);
             if let Some(terminal) = terminals.iter().find(|terminal| terminal["name"] == name) {
-                let address = field(terminal, "address")?;
                 if terminal["state"] == "live" {
-                    let id = field(&attempt, "id")?;
-                    let resume = attempt["resume"] == 1;
-                    let is_primary = resume
-                        && agents
-                            .iter()
-                            .any(|agent| agent["id"] == id && agent["primary_agent"] == 1);
+                    if is_resume {
+                        resuming_live.insert(id.to_owned(), terminal);
+                        continue;
+                    }
+                    let address = field(terminal, "address")?;
                     rows.push(Row {
                         project: self.store.project.clone(),
-                        key: if resume { address.into() } else { id.into() },
+                        key: id.into(),
                         title: format!(
                             "{} — pending session · Enter to attach and send first prompt",
                             harness.name()
                         ),
                         target: Target::Agent(id.into()),
+                        terminal: Some(address.into()),
                         activity: terminal["status"].as_str().unwrap_or_default().into(),
-                        is_primary,
+                        is_primary: false,
                     });
-                    if !resume && let Some(parents) = historical_parents.get(id) {
+                    if let Some(parents) = historical_parents.get(id) {
                         for parent_address in parents {
                             self.append_children(&mut rows, &mut children, parent_address, 1)?;
                         }
@@ -111,9 +113,11 @@ impl Manager {
         for agent in &agents {
             let id = field(agent, "id")?;
             let expected = terminal_name(field(agent, "token")?);
-            let live = terminals
-                .iter()
-                .find(|t| t["name"] == expected && t["state"] == "live");
+            let live = resuming_live.get(id).copied().or_else(|| {
+                terminals
+                    .iter()
+                    .find(|t| t["name"] == expected && t["state"] == "live")
+            });
             let mut status = live
                 .map(|t| t["status"].as_str().unwrap_or("unknown"))
                 .unwrap_or("exited · resume");
@@ -140,7 +144,10 @@ impl Manager {
             } else {
                 status = "session unresolved";
             }
-            rows.push(self.agent_row(agent, status, activity, task.as_deref())?);
+            let live_address = (status != "session unresolved")
+                .then(|| live.and_then(|t| t["address"].as_str()))
+                .flatten();
+            rows.push(self.agent_row(agent, status, live_address, activity, task.as_deref())?);
             if let Some(parents) = historical_parents.get(id) {
                 for address in parents {
                     self.append_children(&mut rows, &mut children, address, 1)?;
@@ -173,6 +180,7 @@ impl Manager {
                         terminal["name"].as_str().unwrap_or(address)
                     ),
                     target: Target::Terminal(address.into()),
+                    terminal: Some(address.into()),
                     activity: status.into(),
                     is_primary: false,
                 });
@@ -192,6 +200,7 @@ impl Manager {
             rows.push(self.agent_row(
                 agent,
                 "status unavailable",
+                None,
                 Activity::Other,
                 task.as_deref(),
             )?);
@@ -208,6 +217,7 @@ impl Manager {
             key: "primary".into(),
             title: format!("primary — {status}"),
             target: Target::Primary,
+            terminal: None,
             activity: Activity::Other,
             is_primary: false,
         }]
@@ -217,6 +227,7 @@ impl Manager {
         &self,
         agent: &Value,
         status: &str,
+        terminal: Option<&str>,
         activity: Activity,
         task: Option<&str>,
     ) -> Result<Row> {
@@ -235,6 +246,7 @@ impl Manager {
             key: id.into(),
             title: format!("{name} — {status}"),
             target: Target::Agent(id.into()),
+            terminal: terminal.map(str::to_owned),
             activity,
             is_primary,
         })
@@ -250,7 +262,8 @@ impl Manager {
         for terminal in children.remove(parent).unwrap_or_default() {
             let address = field(&terminal, "address")?;
             let name = terminal["name"].as_str().unwrap_or(address);
-            let status = if terminal["state"] == "live" {
+            let live = terminal["state"] == "live";
+            let status = if live {
                 terminal["status"].as_str().unwrap_or("unknown")
             } else {
                 "exited"
@@ -260,6 +273,7 @@ impl Manager {
                 key: address.into(),
                 title: format!("{}└─ {name} — {status}", "  ".repeat(depth - 1)),
                 target: Target::Terminal(address.into()),
+                terminal: live.then(|| address.into()),
                 activity: status.into(),
                 is_primary: false,
             });

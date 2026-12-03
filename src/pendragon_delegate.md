@@ -11,11 +11,11 @@ description: >-
 
 When running inside a Pendragon-managed Herdr Core terminal (`HC_TERMINAL_ID` and `PENDRAGON_DELEGATE` are set), use `"$PENDRAGON_DELEGATE" --delegate` to spawn an interactive child terminal under this agent. The child appears indented beneath this agent in Pendragon and outlives the parent if stopped.
 
-If `HC_TERMINAL_ID` or `PENDRAGON_DELEGATE` is not set, this skill does not apply—use built-in `invoke_subagent` instead.
+If `HC_TERMINAL_ID` or `PENDRAGON_DELEGATE` is not set, this skill does not apply{{UNSET_FALLBACK}}.
 
 ## Spawn a child agent
 
-Run the command outside the terminal sandbox (`BypassSandbox: true`) because `hc` communicates over the Herdr Core Unix socket:
+Run the command outside the terminal sandbox (`{{UNSANDBOXED_PARAM}}`) because `hc` communicates over the Herdr Core Unix socket:
 
 ```sh
 "$PENDRAGON_DELEGATE" --delegate --name <short-name> <<'EOF'
@@ -31,7 +31,7 @@ Options:
 
 ## Monitor and inspect output
 
-The command prints the child terminal name and Core address (for example `t42`). Run follow-up `hc` commands with `BypassSandbox: true`:
+The command prints the child terminal name and Core address (for example `t42`). Run follow-up `hc` commands with `{{UNSANDBOXED_PARAM}}`:
 
 - Wait until it stops working: `hc wait <address>`
 - Read its terminal output: `hc read <address>`

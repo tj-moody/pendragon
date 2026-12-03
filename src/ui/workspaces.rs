@@ -128,6 +128,7 @@ impl WorkspaceViews {
                 target: Target::Project {
                     available: entry.available,
                 },
+                terminal: None,
                 activity: Activity::Other,
                 is_primary: false,
             });
@@ -153,6 +154,7 @@ impl WorkspaceViews {
                 project: project.clone(),
                 title: format!("  {}", row.title),
                 target: row.target.clone(),
+                terminal: row.terminal.clone(),
                 activity: row.activity,
                 is_primary: row.is_primary,
             }));
@@ -187,6 +189,7 @@ mod tests {
                 key: "primary".into(),
                 title: title.into(),
                 target: Target::Primary,
+                terminal: None,
                 activity,
                 is_primary: false,
             }]),
@@ -232,6 +235,7 @@ mod tests {
                 key: "helper".into(),
                 title: format!("Review tests — {status}"),
                 target: Target::Agent("helper".into()),
+                terminal: None,
                 activity,
                 is_primary: false,
             });
